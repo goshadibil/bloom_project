@@ -6,6 +6,7 @@ from threading import Lock
 from time import time
 from typing import Annotated, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 import base64
 import binascii
 import hmac
@@ -33,6 +34,7 @@ load_dotenv(ROOT / ".env")
 LIFETIME = 60 * 60 * 24 * 14
 INITIAL_FLOWER_STOCK = 24
 IMAGE_LEASE_SECONDS = 300
+IMAGE_QUOTA_TIMEZONE = ZoneInfo("Europe/Moscow")
 KEY = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 Password = Annotated[str, Field(min_length=8, max_length=100)]
 Message = Annotated[str, Field(max_length=800)]
@@ -250,9 +252,9 @@ def create_app(database_url=None):
             raise
 
     def image_limit():
-        return int(os.getenv("AI_MAX_IMAGE_GENERATIONS_PER_BOUQUET", "3"))
+        return int(os.getenv("AI_MAX_IMAGE_GENERATIONS_PER_BOUQUET", "5"))
 
-    def reserve_image(session, bouquet, role, mode):
+    def reserve_image(session, bouquet, role, mode, owner, user):
         session.execute(insert(ImageUsage).values(bouquet=bouquet, role=role, used=0, lease_expires=0)
                         .on_conflict_do_nothing())
         usage = session.get(ImageUsage, (bouquet, role))
@@ -260,23 +262,33 @@ def create_app(database_url=None):
             raise APIError(409, "image_in_progress", "Визуализация уже создаётся. Дождитесь результата.")
         if usage.used >= image_limit():
             raise APIError(429, "image_bouquet_limit", "Лимит визуализаций для этого букета исчерпан. Доступен предпросмотр.")
-        day = now()[:10] if mode == "real" else None
-        if day:
-            reserve_daily(session, day, "images", int(os.getenv("AI_DAILY_IMAGES", "8")), "image_daily_limit",
+        charges = ()
+        if mode == "real":
+            day = datetime.now(IMAGE_QUOTA_TIMEZONE).date().isoformat()
+            reserve_daily(session, day, "images", int(os.getenv("AI_DAILY_IMAGES", "50")), "image_daily_limit",
                           "Дневной лимит генераций исчерпан. Можно отправить предпросмотр.")
+            if user:
+                key = f"images:account:{user.id}"
+                reserve_daily(session, day, key, int(os.getenv("AI_DAILY_IMAGES_ACCOUNT", "10")),
+                              "image_account_daily_limit", "Дневной лимит изображений для аккаунта исчерпан.")
+            else:
+                key = f"images:guest:{owner}"
+                reserve_daily(session, day, key, int(os.getenv("AI_DAILY_IMAGES_GUEST", "3")),
+                              "image_guest_daily_limit", "Дневной лимит изображений для гостя исчерпан.")
+            charges = ((day, "images"), (day, key))
         usage.used += 1
         usage.lease = secrets.token_hex(16)
         usage.lease_expires = int(time()) + IMAGE_LEASE_SECONDS
         session.commit()
-        return usage.used, usage.lease, day
+        return usage.used, usage.lease, charges
 
-    def finish_image(session, bouquet, role, lease, day, *, refund=False):
+    def finish_image(session, bouquet, role, lease, charges, *, refund=False):
         scope = (ImageUsage.bouquet == bouquet, ImageUsage.role == role)
         session.execute(update(ImageUsage).where(*scope, ImageUsage.lease == lease).values(lease=None, lease_expires=0))
         if refund:
             session.execute(update(ImageUsage).where(*scope, ImageUsage.used > 0).values(used=ImageUsage.used - 1))
-            if day:
-                refund_daily(session, day, "images")
+            for charge in charges:
+                refund_daily(session, *charge)
 
     with db() as session:
         entries = [
@@ -343,6 +355,10 @@ def create_app(database_url=None):
         visitor(request, response)
         with db() as session:
             return {"catalog": live_catalog(session), "mode": ai.mode(), "max_stems": 51}
+
+    @app.get("/api/health", include_in_schema=False)
+    def health():
+        return {"status": "ok"}
 
     @app.post("/api/quote")
     def calculate(bouquet: Bouquet):
@@ -453,13 +469,13 @@ def create_app(database_url=None):
                         raise HTTPException(422, "Предыдущая визуализация относится к другому составу.")
                     previous_image = previous.image
             ai.validate_provider("image")
-            attempts, lease, day = reserve_image(session, bouquet, role, current_mode)
+            attempts, lease, charges = reserve_image(session, bouquet, role, current_mode, owner, user)
 
         try:
             image = ai.generate(snapshot, payload.wishes, reference_image=payload.reference_image, previous_image=previous_image)
         except Exception as exc:
             with db() as session:
-                finish_image(session, bouquet, role, lease, day, refund=isinstance(exc, ai.ProviderRejected))
+                finish_image(session, bouquet, role, lease, charges, refund=isinstance(exc, ai.ProviderRejected))
                 session.commit()
             raise
 
@@ -469,7 +485,7 @@ def create_app(database_url=None):
                 snapshot=snapshot, mode=current_mode, image=image, wishes=payload.wishes, created=now(),
             )
             session.add(item)
-            finish_image(session, bouquet, role, lease, day)
+            finish_image(session, bouquet, role, lease, charges)
             session.commit()
             return {**generation_data(item), "image_attempts": attempts, "image_limit": image_limit()}
 

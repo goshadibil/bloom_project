@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import base64
+from datetime import datetime, timezone
 from io import BytesIO
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ class SubmissionAndLimits(unittest.TestCase):
     def setUp(self):
         settings = patch.dict(os.environ, {
             "AI_MODE": "demo", "PUBLIC_DEPLOY": "false", "FLORIST_EMAIL": "florist@bloom.test",
-            "FLORIST_PASSWORD": "bloom-demo-florist", "AI_MAX_IMAGE_GENERATIONS_PER_BOUQUET": "3",
+            "FLORIST_PASSWORD": "bloom-demo-florist", "AI_MAX_IMAGE_GENERATIONS_PER_BOUQUET": "5",
         })
         settings.start()
         self.addCleanup(settings.stop)
@@ -117,6 +118,10 @@ class SubmissionAndLimits(unittest.TestCase):
         third = self.buyer.post("/api/generate", json={"order_key": order_key})
         self.assertEqual(third.status_code, 201, third.text)
         self.assertEqual(third.json()["image_attempts"], 3)
+        for attempt in (4, 5):
+            generated = self.buyer.post("/api/generate", json={"order_key": order_key})
+            self.assertEqual(generated.status_code, 201, generated.text)
+            self.assertEqual(generated.json()["image_attempts"], attempt)
         with TestClient(create_app(self.database_url), cookies=self.buyer.cookies) as restarted:
             limit = restarted.post("/api/generate", json={"order_key": order_key})
             self.assertEqual(limit.status_code, 429, limit.text)
@@ -183,6 +188,39 @@ class SubmissionAndLimits(unittest.TestCase):
                 self.assertEqual(restarted.post("/api/postcard-text", json=greeting).status_code, 429)
             self.assertEqual(provider.call_count, 3)
 
+    def test_guest_image_limit_follows_cookie_and_resets_at_moscow_midnight(self):
+        before = datetime(2026, 12, 3, 20, 59, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 3, 21, 0, tzinfo=timezone.utc)
+        with self.real_mode(AI_DAILY_IMAGES="50", AI_DAILY_IMAGES_GUEST="3"), \
+                patch("app.ai.httpx.post", side_effect=self.image_provider) as provider, \
+                patch("app.main.datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda zone: before.astimezone(zone)
+            for _ in range(3):
+                self.assertEqual(self.draft_image(draft_id=str(uuid4())).status_code, 201)
+            with TestClient(create_app(self.database_url), cookies=self.buyer.cookies) as restarted:
+                payload = {"bouquet": self.bouquet, "draft_id": str(uuid4())}
+                capped = restarted.post("/api/generate", json=payload)
+                self.assertEqual(capped.status_code, 429, capped.text)
+                self.assertEqual(capped.json()["code"], "image_guest_daily_limit")
+                self.assertEqual(self.client().post("/api/generate", json=payload).status_code, 201)
+                clock.now.side_effect = lambda zone: after.astimezone(zone)
+                self.assertEqual(restarted.post("/api/generate", json={**payload, "draft_id": str(uuid4())}).status_code, 201)
+            self.assertEqual(provider.call_count, 5)
+
+    def test_account_image_limit_is_shared_across_browsers(self):
+        credentials = {"email": "buyer@example.test", "password": "long-enough-for-test"}
+        with self.real_mode(AI_DAILY_IMAGES="50", AI_DAILY_IMAGES_ACCOUNT="10"), \
+                patch("app.ai.generate", return_value=None) as provider:
+            self.assertEqual(self.buyer.post("/api/register", json=credentials).status_code, 201)
+            for _ in range(10):
+                self.assertEqual(self.draft_image(draft_id=str(uuid4())).status_code, 201)
+            other = self.client()
+            self.assertEqual(other.post("/api/login", json=credentials).status_code, 200)
+            capped = other.post("/api/generate", json={"bouquet": self.bouquet, "draft_id": str(uuid4())})
+            self.assertEqual(capped.status_code, 429, capped.text)
+            self.assertEqual(capped.json()["code"], "image_account_daily_limit")
+            self.assertEqual(provider.call_count, 10)
+
     def test_unavailable_previous_image_falls_back_to_uploaded_reference(self):
         other_client = self.client()
         reference = f"data:image/png;base64,{self.png_reference()}"
@@ -203,7 +241,7 @@ class SubmissionAndLimits(unittest.TestCase):
             return httpx.Response(429, request=httpx.Request("POST", url))
 
         greeting = {"message": "Поздравление для годовщины"}
-        with self.real_mode(AI_DAILY_IMAGES="1", AI_MAX_IMAGE_GENERATIONS_PER_BOUQUET="1"):
+        with self.real_mode(AI_DAILY_IMAGES="1", AI_DAILY_IMAGES_GUEST="1", AI_MAX_IMAGE_GENERATIONS_PER_BOUQUET="1"):
             with patch("app.ai.httpx.post", side_effect=rejections):
                 self.assertEqual(self.draft_image().status_code, 429)
                 self.assertEqual(self.buyer.post("/api/postcard-text", json=greeting).status_code, 429)

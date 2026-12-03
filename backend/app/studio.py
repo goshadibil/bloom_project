@@ -1,5 +1,6 @@
 import base64
 from io import BytesIO
+import os
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps
 
@@ -22,7 +23,7 @@ def image_data(content):
         raise ValueError("Empty image")
 
     if alpha.getextrema() == (255, 255):
-        cutout = remove_neutral_background(photo)
+        cutout = None if os.getenv("AI_REMOVE_BACKGROUND", "true").lower() == "false" else remove_neutral_background(photo)
         if cutout:
             photo = cutout.crop(cutout.getchannel("A").getbbox())
         else:
