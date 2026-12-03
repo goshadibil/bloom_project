@@ -1,6 +1,29 @@
 import { useId, useState, useEffect } from 'react';
 import { api, type Generation, type Snapshot, type Variant } from './data';
 
+const atlasRows = [
+  [
+    'rose-pink', 'rose-white', 'rose-red', 'peony-pink',
+    'peony-white', 'tulip-pink', 'tulip-yellow', 'chrysanthemum-white',
+    'chrysanthemum-yellow', 'daisy-white', 'hydrangea-blue', 'hydrangea-pink',
+  ],
+  [
+    'gerbera-pink', 'gerbera-yellow', 'lily-white', 'lily-pink',
+    'lisianthus-white', 'lisianthus-purple', 'alstroemeria-pink', 'alstroemeria-yellow',
+    'gypsophila-white', 'eucalyptus-green',
+  ],
+];
+const photoTiles = new Map(atlasRows.flatMap((entries, atlas) => entries.map((id, index) => [
+  id, { href: `/media/flowers-${atlas ? 'b' : 'a'}.webp`, x: index % 4 * 362, y: Math.floor(index / 4) * 362 },
+] as const)));
+
+// Each WebP is reused across tiles and the vase. SVG viewports crop without loading any other image.
+function StemPhoto({ tile, full }: { tile: NonNullable<ReturnType<typeof photoTiles.get>>; full?: boolean }) {
+  const image = <image href={tile.href} width="1448" height="1086" />;
+  return full ? <svg viewBox={`${tile.x} ${tile.y} 362 362`} overflow="hidden">{image}</svg> :
+    <svg x="-39" y="-25" width="78" height="51" viewBox={`${tile.x} ${tile.y} 362 237`} overflow="hidden">{image}</svg>;
+}
+
 function petals(count: number, xRadius: number, yRadius: number, orbit: number, paint: string, offset = 0) {
   return Array.from({ length: count }, (_, index) => {
     const angle = 360 * index / count + offset;
@@ -59,6 +82,10 @@ function FlowerHead({ kind, color, id }: { kind: string; color: string; id: stri
 
 export function StemArt({ variant }: { variant: Variant }) {
   const id = useId();
+  const tile = photoTiles.get(variant.id);
+  if (tile) return <svg viewBox="0 0 110 110" role="img" aria-label={[variant.name, variant.color].filter(Boolean).join(', ')}>
+    <svg x="8" y="8" width="94" height="94"><StemPhoto tile={tile} full /></svg>
+  </svg>;
   return <svg viewBox="0 0 100 118" role="img" aria-label={variant.name}>
     <path d="M49 103Q45 80 51 35" stroke="#608069" strokeWidth="2.3" fill="none" />
     <path d="M48 85Q25 84 25 65Q43 69 48 85ZM48 74Q56 56 74 61Q65 75 48 74Z" fill="#73907b" />
@@ -76,12 +103,11 @@ export function BouquetArt({ snapshot, dressed = false, variation = '', home = f
     Array.from({ length: variant.quantity }, (_, index) => ({ variant, key: variant.id + '-' + index })),
   );
   const version = seedFor(variation);
-  const geometry = stems.map(({ variant, key }, index) => {
-    const slot = stems.length === 1 ? 0 : (index / (stems.length - 1) - .5) * 2;
+  const geometry = stems.map(({ variant, key }) => {
     const seed = seedFor(key) + version;
-    const spread = Math.min(115, 36 + stems.length * 9);
-    const x = 180 + slot * spread + (unit(seed) - .5) * 24;
-    const y = 81 + Math.abs(slot) * 48 + unit(seed + 1) * (stems.length > 10 ? 75 : 38);
+    const slot = unit(seed) * 2 - 1;
+    const x = 180 + slot * 112;
+    const y = 73 + Math.abs(slot) * 46 + unit(seed + 1) * 68;
     const scale = Math.max(.54, 1.12 - stems.length * .014) + unit(seed + 2) * .17;
     return { variant, key, x, y, scale, rotation: slot * 26 + (unit(seed + 4) - .5) * 17 };
   }).sort((a, b) => a.y - b.y);
@@ -93,13 +119,13 @@ export function BouquetArt({ snapshot, dressed = false, variation = '', home = f
   return <svg className={home ? 'bouquet-art home-art' : 'bouquet-art'} viewBox="0 0 360 360" role="img" aria-label={snapshot.count ? `Визуализация букета, стеблей ${snapshot.count}` : 'Пустая ваза'}>
     <defs>
       <linearGradient id={drawingId + 'vase'} x1="0" x2="1" y1=".1" y2=".2">
-        <stop stopColor="#6c8b87" /><stop offset=".24" stopColor="#d1e0cf" /><stop offset=".59" stopColor="#b1cdc4" /><stop offset="1" stopColor="#65837c" />
+        <stop stopColor="#87abb7" /><stop offset=".24" stopColor="#e6f4f9" /><stop offset=".59" stopColor="#b6dce6" /><stop offset="1" stopColor="#89acb7" />
       </linearGradient>
       <linearGradient id={drawingId + 'wrap'} x1=".1" x2=".95" y1="0" y2=".9">
         <stop stopColor="#fff6ec" stopOpacity=".93" /><stop offset=".44" stopColor={wrapColor} /><stop offset="1" stopColor={wrapColor} stopOpacity=".78" />
       </linearGradient>
     </defs>
-    <ellipse cx="183" cy="322" rx={dressed ? 95 : 81} ry="12" fill="#425749" opacity=".11" />
+    <ellipse cx="183" cy="322" rx={dressed ? 95 : 81} ry="12" fill="#426478" opacity=".11" />
     {wrap && <path d="M167 288L67 143Q102 149 122 131L161 169L221 119L288 157L199 287Z" fill={wrapColor} opacity={wrap.kind === 'clear' ? '.38' : '.9'} />}
     {!dressed && <ellipse cx="180" cy="230" rx="47" ry="9" fill="#597d73" opacity=".35" />}
     {geometry.map(({ key, x, y, rotation, scale, variant }) => <path key={key} d={`M${180 + rotation * .35} ${dressed ? 303 : 317} Q${174 + (x - 180) * .4} 219 ${x} ${y + 6}`} fill="none" stroke={variant.kind === 'eucalyptus' ? '#6d886c' : '#6a896d'} strokeWidth={2 * scale + .45} />)}
@@ -127,9 +153,12 @@ export function BouquetArt({ snapshot, dressed = false, variation = '', home = f
       <path d="M145 249Q143 262 134 286Q129 305 151 311M153 250Q151 274 144 288" fill="none" stroke="#f4fbef" strokeWidth="2" strokeOpacity=".43" />
       <ellipse cx="180" cy="230" rx="47" ry="9" fill="none" stroke="#72938a" strokeOpacity=".62" strokeWidth="2" />
     </g>}
-    {geometry.map(({ key, x, y, scale, rotation, variant }) => <g key={key} transform={`translate(${x} ${y}) rotate(${rotation}) scale(${scale})`}>
-      <FlowerHead id={drawingId + key} kind={variant.kind} color={variant.hex} />
-    </g>)}
+    {geometry.map(({ key, x, y, scale, rotation, variant }) => {
+      const tile = photoTiles.get(variant.id);
+      return <g key={key} className="bouquet-stem" transform={`translate(${x} ${y}) rotate(${rotation}) scale(${scale})`}>
+        {tile ? <StemPhoto tile={tile} /> : <FlowerHead id={drawingId + key} kind={variant.kind} color={variant.hex} />}
+      </g>;
+    })}
     {dressed && snapshot.postcard && <g transform="translate(244 269) rotate(-8)">
       <rect width="64" height="43" rx="3" fill={snapshot.postcard.hex} stroke="#fff7ef" strokeWidth="1" />
       <path d="M6 6h52v31H6zM25 25q9-15 17-11q-3 10-17 11Z" fill="none" stroke="#6c5552" strokeWidth=".8" />

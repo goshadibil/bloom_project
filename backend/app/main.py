@@ -1,11 +1,13 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from functools import partial
 from hashlib import pbkdf2_hmac, sha256
 from pathlib import Path
 from threading import Lock
 from time import time
 from typing import Annotated, Literal
+from uuid import UUID
+import base64
+import binascii
 import hmac
 import os
 import re
@@ -23,15 +25,18 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as Database
 
 from . import ai
-from .catalog import Bouquet, CATALOG, Input, quote
-from .db import Base, CatalogEntry, DailyQuota, Generation, Order, Session, User
+from .catalog import Bouquet, CATALOG, Input, StockConflict, quote, snapshot_composition
+from .db import Base, CatalogEntry, DailyQuota, DraftSubmission, FlowerStock, Generation, ImageUsage, Order, Session, User
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
 LIFETIME = 60 * 60 * 24 * 14
+INITIAL_FLOWER_STOCK = 24
+IMAGE_LEASE_SECONDS = 300
 KEY = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 Password = Annotated[str, Field(min_length=8, max_length=100)]
 Message = Annotated[str, Field(max_length=800)]
+ReferenceImage = Annotated[str, Field(max_length=3_000_000, pattern=r"^data:image/png;base64,[A-Za-z0-9+/]+={0,2}$")]
 
 
 class Credentials(Input):
@@ -39,10 +44,16 @@ class Credentials(Input):
     password: Password
 
 
+class AdviceTurn(Input):
+    role: Literal["user", "assistant"]
+    text: Annotated[str, Field(min_length=1, max_length=800)]
+
+
 class Advice(Input):
     bouquet: Bouquet
     message: Annotated[str, Field(min_length=1, max_length=800)]
     budget: Annotated[int, Field(ge=1, le=99999999)] | None = None
+    history: Annotated[list[AdviceTurn], Field(max_length=8)] = Field(default_factory=list)
 
 
 class Greeting(Input):
@@ -53,6 +64,9 @@ class GenerationInput(Input):
     bouquet: Bouquet | None = None
     wishes: Message = ""
     order_key: str | None = None
+    draft_id: UUID | None = None
+    reference_image: ReferenceImage | None = None
+    previous_image_id: Annotated[str, Field(pattern=KEY.pattern)] | None = None
 
 
 class Submit(Input):
@@ -60,6 +74,7 @@ class Submit(Input):
     image_id: str | None = None
     image_ids: Annotated[list[str], Field(max_length=16)] = Field(default_factory=list)
     comment: Message = ""
+    draft_id: UUID | None = None
 
 
 class Contact(Input):
@@ -73,6 +88,12 @@ class OrderAction(Input):
     message: Message = ""
     image_id: str | None = None
     contact: Contact | None = None
+
+
+class APIError(HTTPException):
+    def __init__(self, status, code, detail):
+        super().__init__(status, detail)
+        self.code = code
 
 
 def now():
@@ -143,17 +164,19 @@ def create_app(database_url=None):
             result["image"] = item.image
         return result
 
-    def order_data(session, order, include_details=True, *, show_contact=True):
+    def order_data(session, order, include_details=True, *, show_contact=True, image_role="buyer"):
         result = {
             "key": order.key, "number": order.number, "status": order.status, "snapshot": order.snapshot,
             "created": order.created, "active_image": order.active_image, "proposal_image": order.proposal_image,
         }
         if include_details:
             ids = set(order.images + [order.active_image, order.proposal_image]) - {None}
+            usage = session.get(ImageUsage, (order_bouquet(session, order.key), image_role))
             result.update({
                 "comment": order.comment, "history": order.history, "contact": order.contact if show_contact else None,
                 "claimed": order.owner is not None, "images": [generation_data(item) for item in
                 session.scalars(select(Generation).where(Generation.id.in_(ids)).order_by(Generation.created.desc()))],
+                "image_attempts": usage.used if usage else 0, "image_limit": image_limit(),
             })
         return result
 
@@ -163,38 +186,97 @@ def create_app(database_url=None):
             raise HTTPException(404, "Заявка не найдена или для неё нужен вход.")
         return order
 
-    def get_image(session, image_id, *, owner, order=None):
+    def get_image(session, image_id, *, owner, order=None, required=True):
         image = session.get(Generation, image_id)
         shared = order and image and (image.id in order.images or image.order_key == order.key)
         personal = image and image.owner == owner and image.order_key is None
         if not image or not (shared or personal):
-            raise HTTPException(404, "Визуализация не найдена.")
+            if required:
+                raise HTTPException(404, "Визуализация не найдена.")
+            return None
         return image
 
-    def reserve_quota(kind, *, request=None):
-        if ai.mode() != "real":
-            return
-        if kind == "image":
-            quotas = [("images", int(os.getenv("AI_DAILY_IMAGES", "8")))]
-            message = "Дневной лимит генераций исчерпан. Можно отправить предпросмотр."
-        else:
-            address = request.client.host if request.client else "unknown"
-            quotas = [("text", int(os.getenv("AI_DAILY_TEXT_LIMIT", "40"))),
-                      ("text:" + token_hash(address), int(os.getenv("AI_DAILY_TEXT_PER_IP", "20")))]
-            message = "Дневной лимит запросов консультанту исчерпан. Конструктор доступен."
-        day = now()[:10]
-        with db() as session:
-            for key, limit in quotas:
-                if limit < 1:
-                    raise HTTPException(429, message)
-                statement = insert(DailyQuota).values(day=day, quota=key, used=1)
-                statement = statement.on_conflict_do_update(
-                    index_elements=["day", "quota"], set_={"used": DailyQuota.used + 1},
-                    where=DailyQuota.used < limit,
-                )
-                if session.execute(statement).rowcount != 1:
-                    raise HTTPException(429, message)
-            session.commit()
+    def own_draft(session, draft_id, owner):
+        draft_id = str(draft_id)
+        session.execute(insert(DraftSubmission).values(id=draft_id, owner=owner).on_conflict_do_nothing())
+        draft = session.get(DraftSubmission, draft_id)
+        if draft.owner != owner:
+            raise APIError(404, "draft_not_found", "Черновик не найден.")
+        return draft
+
+    def order_bouquet(session, order_key):
+        draft_id = session.scalar(select(DraftSubmission.id).where(DraftSubmission.order_key == order_key))
+        return f"draft:{draft_id}" if draft_id else f"order:{order_key}"
+
+    def reserve_daily(session, day, key, limit, code, message):
+        if limit < 1:
+            raise APIError(429, code, message)
+        statement = insert(DailyQuota).values(day=day, quota=key, used=1).on_conflict_do_update(
+            index_elements=["day", "quota"], set_={"used": DailyQuota.used + 1}, where=DailyQuota.used < limit,
+        )
+        if session.execute(statement).rowcount != 1:
+            raise APIError(429, code, message)
+
+    def refund_daily(session, day, key):
+        session.execute(update(DailyQuota).where(DailyQuota.day == day, DailyQuota.quota == key, DailyQuota.used > 0)
+                        .values(used=DailyQuota.used - 1))
+
+    @contextmanager
+    def text_request(request):
+        charge = None
+
+        def reserve():
+            nonlocal charge
+            day = now()[:10]
+            with db() as session:
+                user = authenticate(session, request)
+                if user:
+                    key, limit = f"text:account:{user.id}", int(os.getenv("AI_DAILY_TEXT_ACCOUNT", "20"))
+                else:
+                    address = request.client.host if request.client else "unknown"
+                    key, limit = f"text:guest:{token_hash(address)}", int(os.getenv("AI_DAILY_TEXT_GUEST", "10"))
+                reserve_daily(session, day, key, limit, "text_daily_limit",
+                              "Дневной лимит запросов помощнику исчерпан. Конструктор доступен.")
+                session.commit()
+                charge = (day, key)
+
+        try:
+            yield reserve
+        except ai.ProviderRejected:
+            if charge:
+                with db() as session:
+                    refund_daily(session, *charge)
+                    session.commit()
+            raise
+
+    def image_limit():
+        return int(os.getenv("AI_MAX_IMAGE_GENERATIONS_PER_BOUQUET", "3"))
+
+    def reserve_image(session, bouquet, role, mode):
+        session.execute(insert(ImageUsage).values(bouquet=bouquet, role=role, used=0, lease_expires=0)
+                        .on_conflict_do_nothing())
+        usage = session.get(ImageUsage, (bouquet, role))
+        if usage.lease and usage.lease_expires > time():
+            raise APIError(409, "image_in_progress", "Визуализация уже создаётся. Дождитесь результата.")
+        if usage.used >= image_limit():
+            raise APIError(429, "image_bouquet_limit", "Лимит визуализаций для этого букета исчерпан. Доступен предпросмотр.")
+        day = now()[:10] if mode == "real" else None
+        if day:
+            reserve_daily(session, day, "images", int(os.getenv("AI_DAILY_IMAGES", "8")), "image_daily_limit",
+                          "Дневной лимит генераций исчерпан. Можно отправить предпросмотр.")
+        usage.used += 1
+        usage.lease = secrets.token_hex(16)
+        usage.lease_expires = int(time()) + IMAGE_LEASE_SECONDS
+        session.commit()
+        return usage.used, usage.lease, day
+
+    def finish_image(session, bouquet, role, lease, day, *, refund=False):
+        scope = (ImageUsage.bouquet == bouquet, ImageUsage.role == role)
+        session.execute(update(ImageUsage).where(*scope, ImageUsage.lease == lease).values(lease=None, lease_expires=0))
+        if refund:
+            session.execute(update(ImageUsage).where(*scope, ImageUsage.used > 0).values(used=ImageUsage.used - 1))
+            if day:
+                refund_daily(session, day, "images")
 
     with db() as session:
         entries = [
@@ -202,6 +284,16 @@ def create_app(database_url=None):
             for category, items in CATALOG.items() for position, item in enumerate(items)
         ]
         session.execute(insert(CatalogEntry).on_conflict_do_nothing(), entries)
+        stored_catalog = {category: [] for category in CATALOG}
+        for entry in session.scalars(select(CatalogEntry).order_by(CatalogEntry.position)):
+            if entry.category in stored_catalog and entry.category != "postcards":
+                stored_catalog[entry.category].append(entry.attributes)
+        stored_catalog["postcards"] = CATALOG["postcards"]
+        stored_catalog["ribbons"] = [{**item, "price": 0} for item in stored_catalog["ribbons"]]
+        session.execute(insert(FlowerStock).on_conflict_do_nothing(), [
+            {"id": item["id"], "quantity": INITIAL_FLOWER_STOCK if item["available"] else 0}
+            for item in stored_catalog["flowers"]
+        ])
         florist = session.scalar(select(User).where(User.email == florist_email))
         if florist is None:
             session.add(User(email=florist_email, password=password_hash(florist_password), role="florist"))
@@ -211,10 +303,17 @@ def create_app(database_url=None):
             florist.password = password_hash(florist_password)
             session.execute(delete(Session).where(Session.user_id == florist.id))
         session.commit()
-        stored_catalog = {category: [] for category in CATALOG}
-        for entry in session.scalars(select(CatalogEntry).order_by(CatalogEntry.position)):
-            stored_catalog[entry.category].append(entry.attributes)
-    quote_current = partial(quote, catalog=stored_catalog)
+
+    def live_catalog(session):
+        quantities = dict(session.execute(select(FlowerStock.id, FlowerStock.quantity)).tuples().all())
+        return {**stored_catalog, "flowers": [
+            {**item, "stock": quantities.get(item["id"], 0), "available": quantities.get(item["id"], 0) > 0,
+             "is_greenery": item["kind"] == "eucalyptus"}
+            for item in stored_catalog["flowers"]
+        ]}
+
+    def quote_current(session, bouquet, *, required=False):
+        return quote(bouquet, required=required, catalog=live_catalog(session))
 
     app = FastAPI(title="Bloom Studio", version="1.0", description="API конструктора букетов и согласования заявок")
 
@@ -231,27 +330,43 @@ def create_app(database_url=None):
     async def invalid_input(request, exc):
         return JSONResponse(status_code=422, content={"detail": "Проверьте заполнение полей и допустимые значения."})
 
+    @app.exception_handler(StockConflict)
+    async def stock_conflict(request, exc):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "code": "stock_conflict"})
+
+    @app.exception_handler(APIError)
+    async def api_error(request, exc):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "code": exc.code})
+
     @app.get("/api/catalog")
     def catalog(request: Request, response: Response):
         visitor(request, response)
-        return {"catalog": stored_catalog, "mode": ai.mode(), "max_stems": 51}
+        with db() as session:
+            return {"catalog": live_catalog(session), "mode": ai.mode(), "max_stems": 51}
 
     @app.post("/api/quote")
     def calculate(bouquet: Bouquet):
-        return quote_current(bouquet)
+        with db() as session:
+            return quote_current(session, bouquet)
 
     @app.post("/api/advice")
     def consult(payload: Advice, request: Request):
-        quote_current(payload.bouquet)
-        reserve_quota("text", request=request)
+        with db() as session:
+            catalog_now = live_catalog(session)
+        quote(payload.bouquet, catalog=catalog_now)
         budget = ai.budget_from(payload.message) or payload.budget
-        message, proposal = ai.advice(payload.bouquet, payload.message, budget, catalog=stored_catalog)
+        with text_request(request) as reserve:
+            message, proposal = ai.advice(payload.bouquet, payload.message, budget, catalog=catalog_now,
+                                          history=[turn.model_dump() for turn in payload.history], before_request=reserve)
+        if proposal:
+            with db() as session:
+                quote_current(session, proposal)
         return {"mode": ai.mode(), "message": message, "budget": budget, "bouquet": proposal}
 
     @app.post("/api/postcard-text")
     def postcard(payload: Greeting, request: Request):
-        reserve_quota("text", request=request)
-        return {"text": ai.postcard_text(payload.message), "mode": ai.mode()}
+        with text_request(request) as reserve:
+            return {"text": ai.postcard_text(payload.message, before_request=reserve), "mode": ai.mode()}
 
     @app.post("/api/register", status_code=201)
     def register(payload: Credentials, response: Response):
@@ -303,29 +418,60 @@ def create_app(database_url=None):
     @app.post("/api/generate", status_code=201)
     def generate(payload: GenerationInput, request: Request, response: Response):
         owner = visitor(request, response)
+        current_mode = ai.mode()
+        if payload.reference_image:
+            try:
+                reference = base64.b64decode(payload.reference_image.split(",", 1)[1], validate=True)
+            except binascii.Error:
+                raise HTTPException(422, "Добавьте предпросмотр в формате PNG.") from None
+            if not reference.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+                raise HTTPException(422, "Добавьте предпросмотр в формате PNG.")
         with db() as session:
-            order = get_order(session, payload.order_key, authenticate(session, request)) if payload.order_key else None
+            user = authenticate(session, request)
+            role = user.role if user else "buyer"
+            order = get_order(session, payload.order_key, user) if payload.order_key else None
             if order:
-                user = authenticate(session, request)
-                allowed = {"review", "changes", "proposed"} if user and user.role == "florist" else {"changes", "proposed"}
+                allowed = {"review", "changes", "proposed"} if role == "florist" else {"changes"}
                 if order.status not in allowed:
                     raise HTTPException(409, "На этом этапе нельзя изменить визуализацию.")
                 snapshot = order.snapshot
+                bouquet = order_bouquet(session, order.key)
             elif payload.bouquet:
-                snapshot = quote_current(payload.bouquet, required=True)
+                draft = own_draft(session, payload.draft_id, owner) if payload.draft_id else None
+                if draft and draft.order_key:
+                    raise APIError(409, "draft_submitted", "Букет уже отправлен флористу. Откройте заявку.")
+                snapshot = quote_current(session, payload.bouquet, required=True)
+                bouquet = f"draft:{draft.id}" if draft else f"visitor:{token_hash(owner + repr(snapshot_composition(snapshot)))}"
             else:
                 raise HTTPException(422, "Добавьте цветы перед генерацией.")
-        current_mode = ai.mode()
-        reserve_quota("image")
-        image = ai.generate(snapshot, payload.wishes)
+
+            previous_image = None
+            if payload.previous_image_id:
+                previous = get_image(session, payload.previous_image_id, owner=owner, order=order, required=False)
+                if previous and (not order or previous.id in order.images or previous.owner == owner):
+                    if snapshot_composition(previous.snapshot) != snapshot_composition(snapshot):
+                        raise HTTPException(422, "Предыдущая визуализация относится к другому составу.")
+                    previous_image = previous.image
+            ai.validate_provider("image")
+            attempts, lease, day = reserve_image(session, bouquet, role, current_mode)
+
+        try:
+            image = ai.generate(snapshot, payload.wishes, reference_image=payload.reference_image, previous_image=previous_image)
+        except Exception as exc:
+            with db() as session:
+                finish_image(session, bouquet, role, lease, day, refund=isinstance(exc, ai.ProviderRejected))
+                session.commit()
+            raise
+
         with db() as session:
             item = Generation(
                 id=secrets.token_urlsafe(24), owner=owner, order_key=order.key if order else None,
                 snapshot=snapshot, mode=current_mode, image=image, wishes=payload.wishes, created=now(),
             )
             session.add(item)
+            finish_image(session, bouquet, role, lease, day)
             session.commit()
-            return generation_data(item)
+            return {**generation_data(item), "image_attempts": attempts, "image_limit": image_limit()}
 
     @app.get("/api/generations/{image_id}")
     def read_image(image_id: str, request: Request, response: Response, order_key: str | None = None):
@@ -339,13 +485,20 @@ def create_app(database_url=None):
 
     @app.post("/api/orders", status_code=201)
     def submit(payload: Submit, request: Request, response: Response):
-        snapshot = quote_current(payload.bouquet, required=True)
         owner = visitor(request, response)
         image_ids = list(dict.fromkeys(payload.image_ids + ([payload.image_id] if payload.image_id else [])))
         with db() as session:
+            draft = own_draft(session, payload.draft_id, owner) if payload.draft_id else None
+            if draft and draft.order_key:
+                user = authenticate(session, request)
+                is_florist = user and user.role == "florist"
+                order = get_order(session, draft.order_key, user)
+                return order_data(session, order, show_contact=not is_florist, image_role="florist" if is_florist else "buyer")
+            snapshot = quote_current(session, payload.bouquet, required=True)
+            composition = snapshot_composition(snapshot)
             for image_id in image_ids:
                 image = get_image(session, image_id, owner=owner)
-                if image.snapshot != snapshot:
+                if snapshot_composition(image.snapshot) != composition:
                     raise HTTPException(422, "Изображение относится к другому составу. Выберите актуальный предпросмотр.")
             created = now()
             order = Order(
@@ -354,6 +507,9 @@ def create_app(database_url=None):
                 created=created, history=[{"status": "submitted", "message": payload.comment, "at": created, "role": "buyer"}],
             )
             session.add(order)
+            if draft:
+                session.flush()
+                draft.order_key = order.key
             session.commit()
             return order_data(session, order)
 
@@ -361,7 +517,9 @@ def create_app(database_url=None):
     def get(order_key: str, request: Request):
         with db() as session:
             user = authenticate(session, request)
-            return order_data(session, get_order(session, order_key, user), show_contact=not user or user.role != "florist")
+            is_florist = user and user.role == "florist"
+            return order_data(session, get_order(session, order_key, user), show_contact=not is_florist,
+                              image_role="florist" if is_florist else "buyer")
 
     @app.get("/api/florist/orders")
     def florist_orders(request: Request):
@@ -382,7 +540,7 @@ def create_app(database_url=None):
     }
     buyer_actions = {
         "accept": ({"proposed"}, "approved"), "request_new": ({"proposed", "changes"}, "review"),
-        "resend": ({"proposed", "changes"}, "review"), "checkout": ({"approved"}, "completed"),
+        "resend": ({"changes"}, "review"), "checkout": ({"approved"}, "completed"),
         "claim": ({"completed"}, "completed"),
     }
 
@@ -411,13 +569,15 @@ def create_app(database_url=None):
                 raise HTTPException(422, "Добавьте комментарий для покупателя.")
             if action_name in {"propose", "resend"} and payload.image_id:
                 image = get_image(session, payload.image_id, owner=owner, order=order)
-                if image.snapshot != order.snapshot:
+                if snapshot_composition(image.snapshot) != snapshot_composition(order.snapshot):
                     raise HTTPException(422, "Визуализация относится к другому составу.")
                 changes["images"] = list(dict.fromkeys(order.images + [image.id]))
             if action_name == "propose":
                 changes["proposal_image"] = payload.image_id
             if action_name == "resend":
                 changes.update(active_image=payload.image_id, proposal_image=None)
+                if "message" in payload.model_fields_set:
+                    changes["comment"] = payload.message
             if action_name == "accept":
                 changes.update(active_image=order.proposal_image, proposal_image=None)
             if action_name == "request_new":
@@ -443,9 +603,19 @@ def create_app(database_url=None):
             result = session.execute(update(Order).where(Order.key == order_key, Order.version == order.version).values(**changes))
             if result.rowcount != 1:
                 raise HTTPException(409, "Заявка изменилась. Обновите страницу.")
+            if action_name == "checkout":
+                for item in order.snapshot["items"]:
+                    variant_id, quantity = item["id"], item["quantity"]
+                    stock = session.execute(
+                        update(FlowerStock).where(FlowerStock.id == variant_id, FlowerStock.quantity >= quantity)
+                        .values(quantity=FlowerStock.quantity - quantity)
+                    )
+                    if stock.rowcount != 1:
+                        current_stock = session.scalar(select(FlowerStock.quantity).where(FlowerStock.id == variant_id))
+                        raise StockConflict(item, current_stock or 0)
             session.commit()
             session.refresh(order)
-            return order_data(session, order, show_contact=not florist_action)
+            return order_data(session, order, show_contact=not florist_action, image_role="florist" if florist_action else "buyer")
 
     frontend = Path(os.getenv("FRONTEND_DIST", str(ROOT / "frontend" / "dist")))
     if (frontend / "index.html").is_file():

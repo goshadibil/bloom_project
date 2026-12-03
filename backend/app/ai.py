@@ -1,13 +1,35 @@
 import base64
 from functools import partial
 import json
+import logging
 import os
 import re
+from pathlib import Path
+from time import monotonic, sleep
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
+from pydantic import Field
 
-from .catalog import Bouquet, CATALOG, quote
+from .catalog import Bouquet, CATALOG, Input, POSTCARD_COLORS, quote
+from .studio import image_data
+
+LOGGER = logging.getLogger("uvicorn.error")
+STYLE_REFERENCE = Path(__file__).with_name("assets") / "bouquet-style.jpg"
+IMAGE_LIMIT = 12_000_000
+STUDIO_STYLE = (
+    "Professional Bloom floral product photography. Vertical 3:4 frame, consistent front view "
+    "from a slightly elevated camera, soft diffused studio lighting, neutral color balance, "
+    "realistic textures, and uniform matte cool light gray background. Center the complete bouquet "
+    "with 10–15% margin on all sides. Isolated bouquet, no people, hands, props, furniture, labels, "
+    "text or watermark. Keep the studio style fixed across all requests."
+)
+
+
+class AdviceResult(Input):
+    message: str = Field(min_length=1, max_length=1200)
+    bouquet: Bouquet | None
 
 
 def mode():
@@ -20,11 +42,24 @@ def budget_from(message):
 
 
 def greeting(message):
+    draft = re.search(r"^\s*черновик\s*:\s*(.+)", message, re.I | re.M | re.S)
+    if draft:
+        text = " ".join(draft.group(1).split())
+        text = text[0].upper() + text[1:] if text else ""
+        if text:
+            ending = "" if text.endswith((".", "!", "?")) else "."
+            return (text + ending + " Обнимаю и желаю тебе побольше радостных моментов!")[:300]
     subject = message.lower()
     if "рождения" in subject:
         return "С днём рождения! Пусть каждый день приносит радость, тепло и новые поводы улыбаться."
     if "спасибо" in subject or "благодар" in subject:
         return "Спасибо за твою заботу и за то, что рядом. Очень это ценю!"
+    if "свадьб" in subject or "свадеб" in subject:
+        return "С днём свадьбы! Желаю вам беречь друг друга и с радостью встречать каждый новый день вместе."
+    if "годовщин" in subject:
+        return "С годовщиной! Пусть впереди будет ещё много поводов радоваться вместе и беречь друг друга."
+    if "новосель" in subject:
+        return "С новосельем! Пусть дома всегда будет уютно и найдётся место для дорогих сердцу людей."
     return "Пусть эти цветы подарят тебе улыбку и сделают сегодняшний день чуть теплее."
 
 
@@ -53,17 +88,26 @@ def local_advice(bouquet, message, budget, catalog):
         return "Сохранил указанные позиции и обновил букет в пределах бюджета.", proposal
     decoration_only = current["items"] and any(word in lower for word in ("упаков", "плёнк", "пленк", "лент", "открытк", "оформлен")) and not any(word in lower for word in ("новый букет", "собери", "составь", "удешев"))
     if not decoration_only:
-        flowers = ["rose-pink", "lisianthus-white", "eucalyptus-green"]
+        available = {row["id"]: row for row in catalog["flowers"] if row["available"]}
+        if not available:
+            return "Сейчас в наличии нет стеблей для нового букета.", None
+        preferred = ["rose-pink", "lisianthus-white", "eucalyptus-green"]
         for stem, choice in (("пио", "peony-pink"), ("тюльпан", "tulip-pink"), ("ромаш", "daisy-white"), ("бел", "rose-white"), ("бордов", "rose-red"), ("голуб", "hydrangea-blue"), ("жёлт", "tulip-yellow"), ("желт", "tulip-yellow")):
             if stem in lower:
-                flowers[0] = choice
+                preferred[0] = choice
                 break
-        current["items"] = [{"id": key, "quantity": amount} for key, amount in zip(flowers, (3, 2, 1))]
+        alternatives = [key for key, row in available.items() if row["kind"] == preferred[0].split("-", 1)[0]]
+        first = preferred[0] if preferred[0] in available else next(iter(alternatives), None)
+        choices = dict.fromkeys([first, *preferred[1:], *available])
+        selected = [key for key in choices if key in available]
+        current["items"] = [
+            {"id": key, "quantity": min(amount, available[key].get("stock", 51))}
+            for key, amount in zip(selected, (3, 2, 1))
+        ]
         if keep and bouquet.items:
             kept = [row for row in current_price["items"] if row["name"].lower()[:3] in keep.group(1)]
             if kept:
                 current["items"] = [{"id": row["id"], "quantity": row["quantity"]} for row in kept]
-                flowers[0] = kept[0]["id"]
     if not decoration_only or any(word in lower for word in ("упаков", "плёнк", "пленк", "оформлен")):
         current["packaging"] = None if re.search(r"(без|убери)\s+(упаков|пл[её]нк)", lower) else ("matte-pink" if "розов" in lower else "matte-cream")
     if not decoration_only or any(word in lower for word in ("лент", "оформлен")):
@@ -72,83 +116,118 @@ def local_advice(bouquet, message, budget, catalog):
     if re.search(r"(без|убери)\s+открытк", lower):
         current["postcard"] = None
     elif "открытк" in lower or "рождения" in lower:
-        current["postcard"] = {"id": "birthday" if "рождения" in lower else "universal", "text": greeting(message)}
+        current["postcard"] = {**(current["postcard"] or {}), "text": greeting(message)}
 
     proposal = Bouquet.model_validate(current)
     if budget is not None and calculate(proposal)["total"] > budget:
         if decoration_only or "оставь" in lower:
             return "Пока не получается уложиться в бюджет. Что можно убрать или заменить?", None
-        for key in ("postcard", "ribbon", "packaging"):
-            current[key] = None
-            proposal = Bouquet.model_validate(current)
-            if calculate(proposal)["total"] <= budget:
-                break
-        else:
-            for amount in (5, 3, 1):
-                current["items"] = [{"id": flowers[0], "quantity": amount}]
-                proposal = Bouquet.model_validate(current)
-                if calculate(proposal)["total"] <= budget:
-                    break
-            else:
+        current["packaging"] = None
+        proposal = Bouquet.model_validate(current)
+        if calculate(proposal)["total"] > budget:
+            affordable = [key for key in selected if available[key]["price"] <= budget]
+            if not affordable:
                 return "Пока не получается подобрать букет. Можно выбрать более доступные цветы или увеличить бюджет?", None
+            key = affordable[0]
+            quantity = min(5, budget // available[key]["price"], available[key].get("stock", 51))
+            current["items"] = [{"id": key, "quantity": quantity if quantity % 2 else quantity - 1}]
+            proposal = Bouquet.model_validate(current)
     return "Подобрал композицию и обновил букет. Можешь изменить его в конструкторе или отменить мой выбор.", proposal
 
 
-def provider_request(env_url, env_model, route, payload, timeout):
-    root = os.getenv(env_url, "").rstrip("/")
-    model = os.getenv(env_model, "")
-    key = os.getenv(env_url.replace("_BASE_URL", "_API_KEY"), "")
-    if not (root and model and key):
-        raise HTTPException(503, "API модели ещё не настроен.")
+class ProviderRejected(HTTPException):
+    """The provider rejected the request before accepting a generation."""
+
+
+def validate_provider(kind):
+    if mode() != "real":
+        return
+    root = os.getenv("POLZA_BASE_URL", "https://polza.ai/api/v1").strip().rstrip("/")
+    key = os.getenv("POLZA_API_KEY", "").strip()
+    model = os.getenv(
+        "AI_CHAT_MODEL" if kind == "text" else "AI_IMAGE_MODEL",
+        "deepseek/deepseek-v4-flash" if kind == "text" else "google/gemini-3.1-flash-lite-image",
+    ).strip()
+    if not key or not model or urlsplit(root).scheme != "https":
+        raise HTTPException(503, "Доступ к Polza.ai ещё не настроен.")
+    return root, key, model
+
+
+def provider_request(kind, route, payload, timeout, *, before_request=None):
+    root, key, model = validate_provider(kind)
+    if before_request:
+        before_request()
+    headers = {"Authorization": f"Bearer {key}"}
     try:
-        response = httpx.post(
-            root + route, headers={"Authorization": f"Bearer {key}"},
-            json={"model": model, **payload}, timeout=timeout,
-        )
+        if payload is None:
+            response = httpx.get(root + route, headers=headers, timeout=timeout)
+        else:
+            response = httpx.post(root + route, headers=headers, json={"model": model, **payload}, timeout=timeout)
         response.raise_for_status()
-        return response.json()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError
+        usage = result.get("usage")
+        cost = usage.get("cost_rub") if isinstance(usage, dict) else None
+        LOGGER.info("Polza.ai model=%s endpoint=%s status=%s cost_rub=%s", model, route.split("/")[1],
+                    result.get("status", response.status_code), cost if isinstance(cost, (int, float)) else "-")
+        return result
+    except httpx.HTTPStatusError as failure:
+        status = failure.response.status_code
+        LOGGER.warning("Polza.ai model=%s status=%s", model, status)
+        messages = {
+            401: "Ключ Polza.ai недействителен.",
+            402: "Недостаточно средств или исчерпан лимит ключа Polza.ai.",
+            403: "Ключу Polza.ai не разрешён этот запрос.",
+            404: "Выбранная модель Polza.ai недоступна.",
+            429: "Polza.ai временно ограничил число запросов. Попробуйте позже.",
+        }
+        error = ProviderRejected if payload is not None and 400 <= status < 500 else HTTPException
+        raise error(429 if status == 429 else 502, messages.get(status, "Polza.ai отклонил запрос.")) from None
     except (httpx.HTTPError, ValueError):
-        raise HTTPException(502, "Не удалось получить ответ от модели. Попробуйте ещё раз.") from None
+        LOGGER.warning("Polza.ai model=%s status=invalid_or_unavailable", model)
+        raise HTTPException(502, "Не удалось получить ответ от Polza.ai. Попробуйте позже.") from None
 
 
-def advice(bouquet, message, budget=None, *, catalog=CATALOG):
+def advice(bouquet, message, budget=None, *, catalog=CATALOG, history=(), before_request=None):
     calculate = partial(quote, catalog=catalog)
     if mode() == "demo":
         return local_advice(bouquet, message, budget, catalog)
     if bouquet.items and budget is not None and calculate(bouquet)["total"] > budget and not any(word in message.lower() for word in ("оставь", "убери", "замени", "выбирай")):
         return "Что оставить в букете обязательно? Могу заменить часть цветов или убрать оформление.", None
-    options = {category: [{key: row.get(key) for key in ("id", "name", "color", "price", "width")} for row in rows if row["available"]] for category, rows in catalog.items()}
-    response = provider_request("CHAT_BASE_URL", "CHAT_MODEL", "/chat/completions", {
+    options = {
+        category: [{key: row[key] for key in ("id", "name", "color", "price", "width", "stock") if key in row} for row in rows if row["available"]]
+        for category, rows in catalog.items()
+    }
+    response = provider_request("text", "/chat/completions", {
         "messages": [
-            {"role": "system", "content": "Ты русскоязычный флорист. Выводи только JSON с ключами message (строка) и bouquet (null или объект). Формат bouquet: items [{id,quantity}], packaging (id или null), ribbon (id или null), style (bow/knot), postcard (null или {id,text,recipient,sender}). Используй только каталог. Сохраняй неизменными части, которые не просили менять. При нехватке бюджета спроси, что сохранить, и верни null. Не добавляй недоступные позиции."},
-            {"role": "user", "content": json.dumps({"catalog": options, "current": bouquet.model_dump(), "request": message, "budget": budget}, ensure_ascii=False)},
+            {"role": "system", "content": "Ты русскоязычный флорист. Выводи только JSON с ключами message (строка) и bouquet (null или объект). Формат bouquet: items [{id,quantity}], packaging (id или null), ribbon (id или null), style (bow/knot), postcard (null или {id: 'universal', text, color, design}). Используй только каталог. Количество каждого цветочного варианта не должно превышать stock. Цвет открытки выбирай из postcard_colors, рисунок — plain, floral или line. Сохраняй неизменными части, которые не просили менять. При нехватке бюджета спроси, что сохранить, и верни null."},
+            *({"role": turn["role"], "content": turn["text"]} for turn in history[-8:]),
+            {"role": "user", "content": json.dumps({"catalog": options, "postcard_colors": list(POSTCARD_COLORS), "current": bouquet.model_dump(), "request": message, "budget": budget}, ensure_ascii=False)},
         ],
-        "response_format": {"type": "json_object"}, "max_tokens": 550,
-    }, 25)
+        "response_format": {"type": "json_object"}, "max_tokens": 700, "reasoning": {"effort": "none"},
+    }, 30, before_request=before_request)
     try:
-        result = json.loads(response["choices"][0]["message"]["content"])
-        reply = result["message"]
-        if not isinstance(reply, str) or not reply.strip():
-            raise ValueError
-        proposal = Bouquet.model_validate(result["bouquet"]) if result.get("bouquet") is not None else None
+        result = AdviceResult.model_validate_json(response["choices"][0]["message"]["content"])
+        proposal = result.bouquet
         calculated = calculate(proposal, required=False) if proposal else None
     except (ValueError, KeyError, TypeError, IndexError, HTTPException):
         raise HTTPException(502, "Ответ ИИ не прошёл проверку каталога. Состав сохранён.") from None
     if budget is not None and calculated and calculated["total"] > budget:
         return "Этот вариант вышел за бюджет. Какие цветы или элементы оформления обязательно сохранить?", None
-    return reply[:1200], proposal
+    return result.message, proposal
 
 
-def postcard_text(message):
+def postcard_text(message, *, before_request=None):
     if mode() == "demo":
         return greeting(message)
-    response = provider_request("CHAT_BASE_URL", "CHAT_MODEL", "/chat/completions", {
+    response = provider_request("text", "/chat/completions", {
         "messages": [
-            {"role": "system", "content": "Напиши только русский текст поздравления для открытки длиной до 300 символов."},
+            {"role": "system", "content": "Напиши только русский текст поздравления для открытки длиной до 300 символов. Учти названный повод. Если есть черновик, отредактируй его, сохранив обращение, смысл и важные детали."},
             {"role": "user", "content": message},
         ],
-        "max_tokens": 120,
-    }, 25)
+        "max_tokens": 200, "reasoning": {"effort": "none"},
+    }, 30, before_request=before_request)
     try:
         text = response["choices"][0]["message"]["content"]
         if not isinstance(text, str) or not text.strip():
@@ -158,7 +237,7 @@ def postcard_text(message):
         raise HTTPException(502, "Не удалось прочитать текст открытки.") from None
 
 
-def generate(snapshot, wishes):
+def generate(snapshot, wishes, *, reference_image=None, previous_image=None):
     if mode() == "demo":
         return None
     items = "; ".join(f"{row['name']} ({row['color']}), ровно {row['quantity']} шт" for row in snapshot["items"])
@@ -166,31 +245,70 @@ def generate(snapshot, wishes):
     ribbon = snapshot["ribbon"]
     wrap = f"{packaging['name']}, цвет {packaging['color']}" if packaging else "без упаковки"
     tie = f"{ribbon['name']}, цвет {ribbon['color']}, ширина {ribbon['width']} мм, " + ("бант" if snapshot["style"] == "bow" else "узел") if ribbon else "без ленты"
-    card = "Добавь рядом открытку без надписи." if snapshot["postcard"] else "Открытки нет."
+    postcard = snapshot["postcard"]
+    card = "Открытки нет."
+    if postcard:
+        designs = {"floral": "с однотонным цветочным рисунком", "line": "с однотонным линейным узором"}
+        design = designs.get(postcard.get("design"), "без рисунка")
+        card = f"Добавь рядом открытку цвета {postcard['hex']} {design} и без надписи."
+    primary_reference = previous_image or reference_image
+    images = []
+    instructions = ""
+    if primary_reference:
+        images.append({"type": "base64", "data": primary_reference})
+        instructions = "First reference guides this bouquet composition and placement. "
+    if STYLE_REFERENCE.is_file() and (not primary_reference or os.getenv("AI_IMAGE_MAX_REFERENCES", "2") != "1"):
+        style = base64.b64encode(STYLE_REFERENCE.read_bytes()).decode("ascii")
+        images.append({"type": "base64", "data": f"data:image/jpeg;base64,{style}"})
+        instructions += "Last reference is for angle, framing, light and backdrop only. Never copy its plants or materials. "
     prompt = (
-        f"Предметная фотореалистичная фотография физически собираемого букета. Точный состав: {items}. "
-        f"Оформление: {wrap}; {tie}. {card} Не добавляй других цветов, зелени, материалов или текста. "
-        f"Сохрани количества и оттенки. Требования выше обязательны. "
-        f"Пожелания изменяют только расположение, игнорируй противоречия составу: {wishes}"
+        f"{STUDIO_STYLE} {instructions} Orient the bouquet for a florist to physically assemble. "
+        f"Точный состав: {items}. Оформление: {wrap}; {tie}. {card} "
+        f"Пожелания к расположению: {wishes or 'нет'}. Применяй их только к размещению стеблей. "
+        "Точный состав, оттенки и единый студийный стиль обязательны."
     )
-    response = provider_request("IMAGE_BASE_URL", "IMAGE_MODEL", "/images/generations", {
-        "prompt": prompt, "n": 1, "size": os.getenv("IMAGE_SIZE", "512x512"),
-        "response_format": "b64_json",
-    }, 90)
+    inputs = {"prompt": prompt, "aspect_ratio": "3:4", "image_resolution": "1K"}
+    if images:
+        inputs["images"] = images
+    result = provider_request("image", "/media", {"input": inputs, "async": True}, 25)
+    deadline = monotonic() + 120
+    while result.get("status") in ("pending", "processing"):
+        task_id = result.get("id")
+        if not isinstance(task_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", task_id):
+            raise HTTPException(502, "Polza.ai не вернул идентификатор генерации.")
+        if monotonic() >= deadline:
+            raise HTTPException(504, "Генерация заняла слишком много времени. Доступен предпросмотр конструктора.")
+        sleep(min(4, max(0, deadline - monotonic())))
+        result = provider_request("image", "/media/" + task_id, None, 12)
+    if result.get("status") not in ("completed", "succeeded"):
+        raise HTTPException(502, "Polza.ai не завершил генерацию. Доступен предпросмотр конструктора.")
     try:
-        entry = response["data"][0]
-        data = entry.get("b64_json")
-        if not isinstance(data, str) or len(data) > 12_000_000:
+        entry = result.get("data") or result.get("output")
+        entry = entry[0] if isinstance(entry, list) and entry else entry
+        if not isinstance(entry, dict):
             raise ValueError
-        decoded = base64.b64decode(data, validate=True)
-        if decoded.startswith(b"\x89PNG\r\n\x1a\n"):
-            mime = "image/png"
-        elif decoded.startswith(b"\xff\xd8\xff"):
-            mime = "image/jpeg"
-        elif decoded.startswith(b"RIFF") and decoded[8:12] == b"WEBP":
-            mime = "image/webp"
+        if isinstance(entry.get("b64_json"), str) and len(entry["b64_json"]) <= IMAGE_LIMIT:
+            content = base64.b64decode(entry["b64_json"], validate=True)
         else:
-            raise ValueError
-        return f"data:{mime};base64,{data}"
-    except (KeyError, IndexError, ValueError, TypeError):
-        raise HTTPException(502, "Сервис вернул изображение в неподдерживаемом формате. Доступен предпросмотр конструктора.") from None
+            content = download_image(entry["url"])
+        return image_data(content)
+    except (KeyError, ValueError, TypeError, OSError, httpx.HTTPError):
+        raise HTTPException(502, "Изображение Polza.ai не удалось сохранить. Доступен предпросмотр конструктора.") from None
+
+
+def download_image(url):
+    if not isinstance(url, str):
+        raise ValueError("Invalid image URL")
+    address = urlsplit(url)
+    if (address.scheme != "https" or not address.hostname or address.username or address.password
+            or address.port not in (443, None)
+            or not (address.hostname == "polza.ai" or address.hostname.endswith(".polza.ai"))):
+        raise ValueError("Unexpected image URL")
+    with httpx.stream("GET", url, timeout=15, follow_redirects=False) as response:
+        response.raise_for_status()
+        chunks = bytearray()
+        for chunk in response.iter_bytes():
+            if len(chunks) + len(chunk) > IMAGE_LIMIT:
+                raise ValueError("Image too large")
+            chunks.extend(chunk)
+    return bytes(chunks)

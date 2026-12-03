@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey, JSON, Text
+from sqlalchemy import CheckConstraint, ForeignKey, JSON, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -14,11 +14,27 @@ class CatalogEntry(Base):
     attributes: Mapped[dict] = mapped_column(JSON)
 
 
+class FlowerStock(Base):
+    __tablename__ = "flower_stock"
+    __table_args__ = (CheckConstraint("quantity >= 0"),)
+    id: Mapped[str] = mapped_column(primary_key=True)
+    quantity: Mapped[int]
+
+
 class DailyQuota(Base):
     __tablename__ = "daily_quota"
     day: Mapped[str] = mapped_column(primary_key=True)
     quota: Mapped[str] = mapped_column(primary_key=True)
     used: Mapped[int]
+
+
+class ImageUsage(Base):
+    __tablename__ = "image_usage"
+    bouquet: Mapped[str] = mapped_column(primary_key=True)
+    role: Mapped[str] = mapped_column(primary_key=True)
+    used: Mapped[int]
+    lease: Mapped[str | None]
+    lease_expires: Mapped[int]
 
 
 class User(Base):
@@ -64,3 +80,10 @@ class Order(Base):
     comment: Mapped[str]
     contact: Mapped[dict | None] = mapped_column(JSON)
     created: Mapped[str]
+
+
+class DraftSubmission(Base):
+    __tablename__ = "draft_submissions"
+    id: Mapped[str] = mapped_column(primary_key=True)
+    owner: Mapped[str]
+    order_key: Mapped[str | None] = mapped_column(ForeignKey("orders.key"), unique=True)

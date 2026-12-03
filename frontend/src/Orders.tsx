@@ -1,9 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { DisplayImage } from './BouquetArt';
-import { Composition } from './Builder';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { BouquetArt, DisplayImage } from './BouquetArt';
+import { Composition, optionalBouquetReference } from './Builder';
 import {
-  api, date, errorMessage, money, navigate, statuses,
-  type Contact, type Draft, type Generation, type Order, type Session, type Status,
+  api, ApiError, canEditOrderVersion, date, errorMessage, money, navigate, statuses,
+  type Contact, type Draft, type Generation, type Mode, type Order, type Session, type Snapshot, type Status,
 } from './data';
 
 export function Auth({ session, onSession, claim }: { session: Session | null; onSession: (value: Session | null) => void; claim?: string }) {
@@ -90,11 +90,18 @@ const actionLabels: Record<string, string> = {
   checkout: 'Покупатель оформил заказ', claim: 'Заказ добавлен в личный кабинет',
 };
 
-export function OrderPage({ orderKey, session }: { orderKey: string; session: Session | null }) {
+export function OrderPage({ orderKey, session, onRebuild, mode = 'demo' }: {
+  orderKey: string; session: Session | null; onRebuild: (snapshot: Snapshot) => Promise<void>; mode?: Mode;
+}) {
   const [order, setOrder] = useState<Order>();
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
+  const [stockConflict, setStockConflict] = useState(false);
+  const [imageLimitReached, setImageLimitReached] = useState(false);
+  const operationLock = useRef(false);
+  const reference = useRef<HTMLDivElement>(null);
+  const refreshVersion = useRef(0);
   const [form, setForm] = useState<'propose' | 'refuse' | 'resend' | 'request_new' | null>(null);
   const [message, setMessage] = useState('');
   const [wishes, setWishes] = useState('');
@@ -104,10 +111,16 @@ export function OrderPage({ orderKey, session }: { orderKey: string; session: Se
   const isFlorist = session?.role === 'florist';
   const base = '/orders/' + orderKey;
   const refresh = async (silent = false) => {
+    if (operationLock.current) return;
+    const version = ++refreshVersion.current;
     try {
-      setOrder(await api<Order>(base));
+      const current = await api<Order>(base);
+      if (version !== refreshVersion.current) return;
+      setOrder(current);
       if (!silent) setError('');
-    } catch (reason) { if (!silent) setError(errorMessage(reason)); }
+    } catch (reason) {
+      if (!silent && version === refreshVersion.current) setError(errorMessage(reason));
+    }
   };
   useEffect(() => {
     void refresh();
@@ -116,6 +129,10 @@ export function OrderPage({ orderKey, session }: { orderKey: string; session: Se
   }, [orderKey]);
 
   const action = async (name: string, extra: object = {}) => {
+    if (!order || operationLock.current) return;
+    if (name === 'resend' && !canEditOrderVersion(order.status, 'buyer')) return;
+    operationLock.current = true;
+    refreshVersion.current++;
     setBusy(name);
     setError('');
     try {
@@ -124,18 +141,14 @@ export function OrderPage({ orderKey, session }: { orderKey: string; session: Se
       setMessage('');
       setSelectedImage('');
       setNewImages([]);
-    } catch (reason) { setError(errorMessage(reason)); }
-    finally { setBusy(''); }
-  };
-  const makeImage = async () => {
-    setBusy('generate');
-    setError('');
-    try {
-      const image = await api<Generation>('/generate', { order_key: orderKey, wishes });
-      setNewImages(current => [image, ...current]);
-      setSelectedImage(image.id);
-    } catch (reason) { setError(errorMessage(reason)); }
-    finally { setBusy(''); }
+    } catch (reason) {
+      if (name === 'checkout' && reason instanceof ApiError && reason.code === 'stock_conflict') setStockConflict(true);
+      setError(errorMessage(reason));
+    }
+    finally {
+      operationLock.current = false;
+      setBusy('');
+    }
   };
   const copy = async () => {
     try {
@@ -150,16 +163,43 @@ export function OrderPage({ orderKey, session }: { orderKey: string; session: Se
   const imageChoices = [...newImages, ...order.images];
   const pending = order.images.find(image => image.id === order.proposal_image);
   const current = order.images.find(image => image.id === order.active_image);
-  const displayed = form === 'propose' || form === 'resend' ? imageChoices.find(image => image.id === selectedImage)
-    : order.status === 'proposed' ? pending : current;
+  const mayEditVersion = canEditOrderVersion(order.status, isFlorist ? 'florist' : 'buyer');
+  const requestedVersionEdit = form === 'propose' || form === 'resend';
+  const editVersion = requestedVersionEdit && mayEditVersion;
+  const activeForm = requestedVersionEdit && !mayEditVersion ? null : form;
+  const selected = imageChoices.find(image => image.id === selectedImage);
+  const displayed = editVersion ? selected : order.status === 'proposed' ? pending : current;
+  const limit = order.image_limit ?? newImages[0]?.image_limit;
+  const attempts = Math.max(order.image_attempts ?? 0, newImages[0]?.image_attempts ?? 0);
+  const limitReached = imageLimitReached || (limit !== undefined && attempts >= limit);
+  const makeImage = async () => {
+    if (!editVersion || operationLock.current || limitReached) return;
+    operationLock.current = true;
+    setBusy('generate');
+    setError('');
+    try {
+      const oldImage = [selected, current, ...imageChoices].find(image => image?.mode === 'real' && image.has_image);
+      const referenceImage = mode === 'real' ? await optionalBouquetReference(reference.current) : undefined;
+      const image = await api<Generation>('/generate', {
+        order_key: orderKey, wishes, reference_image: referenceImage, previous_image_id: oldImage?.id,
+      });
+      setNewImages(currentImages => [image, ...currentImages]);
+      setSelectedImage(image.id);
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.code === 'image_bouquet_limit') setImageLimitReached(true);
+      setError(errorMessage(reason));
+    } finally {
+      operationLock.current = false;
+      setBusy('');
+    }
+  };
   const openForm = (next: typeof form) => {
     setForm(next);
-    setMessage('');
+    setMessage(next === 'resend' ? order.comment : '');
     setWishes('');
     setSelectedImage(order.active_image ?? '');
     setError('');
   };
-  const editVersion = form === 'propose' || form === 'resend';
   const newestMessage = order.history.filter(entry => entry.role === 'florist' && entry.message).at(-1);
 
   return <main className="shell section-page">
@@ -173,37 +213,41 @@ export function OrderPage({ orderKey, session }: { orderKey: string; session: Se
     <div className="detail-grid order-detail">
       <section>
         <DisplayImage snapshot={order.snapshot} generation={displayed} orderKey={orderKey} />
-        {order.status === 'proposed' && !form && <p className="helper">На экране вариант, предложенный флористом.</p>}
+        {order.status === 'proposed' && !activeForm && <p className="helper">На экране вариант, предложенный флористом.</p>}
         {newestMessage && <div className="panel florist-note"><h2>Ответ флориста</h2><p>{newestMessage.message}</p></div>}
         {editVersion && <div className="panel version-editor">
-          <h2>{form === 'propose' ? 'Предложить свой вариант' : 'Отправить новую визуализацию'}</h2>
-          <label>Изображение<select value={selectedImage} onChange={event => setSelectedImage(event.target.value)}>
+          <h2>{activeForm === 'propose' ? 'Предложить свой вариант' : 'Изменить изображение'}</h2>
+          {mode === 'real' && <div ref={reference} hidden><BouquetArt snapshot={order.snapshot} dressed /></div>}
+          <label>Изображение<select value={selectedImage} disabled={!!busy} onChange={event => setSelectedImage(event.target.value)}>
             <option value="">Предпросмотр из конструктора</option>
             {imageChoices.map((image, index) => <option key={image.id} value={image.id}>Вариант {imageChoices.length - index} · {date(image.created)}{image.id === order.active_image ? ' · получен от покупателя' : ''}</option>)}
           </select></label>
           <label>Пожелания к расположению цветов<textarea maxLength={800} rows={2} value={wishes} onChange={event => setWishes(event.target.value)} /></label>
-          <button className="button outline" disabled={!!busy} onClick={makeImage}>{busy === 'generate' ? 'Создаём изображение…' : 'Создать другую визуализацию'}</button>
+          {limitReached && <p className="helper">Лимит генераций для этой заявки исчерпан.</p>}
+          <button type="button" className="button outline" disabled={!!busy || limitReached} onClick={makeImage}>
+            {busy === 'generate' ? 'Создаём изображение…' : 'Создать другую визуализацию'}
+          </button>
         </div>}
       </section>
       <section className="panel detail-panel">
         <h2>Состав заказа</h2><Composition snapshot={order.snapshot} />
         {order.comment && <p><strong>Комментарий покупателя</strong><br />{order.comment}</p>}
         {error && <p className="error" role="alert">{error}</p>}
-        {form && <form className="action-form" onSubmit={event => {
+        {activeForm && <form className="action-form" onSubmit={event => {
           event.preventDefault();
-          void action(form, { message, ...(editVersion ? { image_id: selectedImage || null } : {}) });
+          void action(activeForm, { message, ...(editVersion ? { image_id: selectedImage || null } : {}) });
         }}>
-          <label>{form === 'refuse' ? 'Почему букет нельзя собрать?' : form === 'request_new' ? 'Что изменить в изображении?' : 'Комментарий к варианту'}
-            <textarea required={form === 'propose' || form === 'refuse'} rows={3} maxLength={800} value={message} onChange={event => setMessage(event.target.value)} />
+          <label>{activeForm === 'refuse' ? 'Почему букет нельзя собрать?' : activeForm === 'request_new' ? 'Что изменить в изображении?' : activeForm === 'resend' ? 'Комментарий флористу' : 'Комментарий к варианту'}
+            <textarea required={activeForm === 'propose' || activeForm === 'refuse'} rows={3} maxLength={800} value={message} onChange={event => setMessage(event.target.value)} />
           </label>
-          <button className="button primary wide" disabled={!!busy}>{busy && busy !== 'generate' ? 'Отправляем…' : 'Отправить'}</button>
-          {form === 'refuse' && <button className="button outline wide" type="button" disabled={!!busy} onClick={() => {
+          <button className="button primary wide" disabled={!!busy}>{busy && busy !== 'generate' ? 'Отправляем…' : activeForm === 'resend' ? 'Отправить обновление' : 'Отправить'}</button>
+          {activeForm === 'refuse' && <button className="button outline wide" type="button" disabled={!!busy} onClick={() => {
             setForm('propose');
             setSelectedImage(order.active_image ?? '');
           }}>Предложить свою визуализацию</button>}
           <button className="text-button" type="button" onClick={() => setForm(null)} disabled={!!busy}>Закрыть</button>
         </form>}
-        {isFlorist && !form && <div className="action-list">
+        {isFlorist && !activeForm && <div className="action-list">
           {order.status === 'submitted' && <button className="button primary wide" disabled={!!busy} onClick={() => action('take')}>Взять в работу</button>}
           {['review', 'changes'].includes(order.status) && <>
             <button className="button primary wide" disabled={!!busy} onClick={() => action('approve')}>Согласовать букет</button>
@@ -211,12 +255,18 @@ export function OrderPage({ orderKey, session }: { orderKey: string; session: Se
             <button className="text-button" disabled={!!busy} onClick={() => openForm('refuse')}>Не могу собрать</button>
           </>}
         </div>}
-        {!isFlorist && !form && ['proposed', 'changes'].includes(order.status) && <div className="action-list">
+        {!isFlorist && !activeForm && ['proposed', 'changes'].includes(order.status) && <div className="action-list">
           {order.status === 'proposed' && <button className="button primary wide" disabled={!!busy} onClick={() => action('accept')}>Принять вариант флориста</button>}
-          <button className="button outline wide" disabled={!!busy} onClick={() => openForm('resend')}>Отправить своё изображение</button>
+          {order.status === 'changes' && <button className="button outline wide" disabled={!!busy} onClick={() => openForm('resend')}>Изменить изображение и комментарий</button>}
           <button className="text-button" disabled={!!busy} onClick={() => openForm('request_new')}>Запросить другой вариант</button>
         </div>}
-        {!isFlorist && order.status === 'approved' && <form className="action-form" onSubmit={event => { event.preventDefault(); void action('checkout', { contact }); }}>
+        {!isFlorist && order.status === 'approved' && stockConflict && <button className="button primary wide" disabled={!!busy} onClick={async () => {
+          setBusy('rebuild');
+          try { await onRebuild(order.snapshot); }
+          catch (reason) { setError(errorMessage(reason)); }
+          finally { setBusy(''); }
+        }}>{busy === 'rebuild' ? 'Проверяем наличие…' : 'Пересобрать букет'}</button>}
+        {!isFlorist && order.status === 'approved' && !stockConflict && <form className="action-form" onSubmit={event => { event.preventDefault(); void action('checkout', { contact }); }}>
           <h2>Данные для оформления</h2>
           <label>ФИО<input autoComplete="name" required minLength={4} maxLength={120} value={contact.name} onChange={event => setContact({ ...contact, name: event.target.value })} /></label>
           <label>Телефон<input type="tel" autoComplete="tel" required minLength={7} maxLength={28} value={contact.phone} onChange={event => setContact({ ...contact, phone: event.target.value })} /></label>

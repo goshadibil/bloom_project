@@ -1,7 +1,7 @@
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 FLOWERS = [
     ("rose", "Роза", 240, [("pink", "Розовый", "#cf7f93"), ("white", "Белый", "#f6e8d9"), ("red", "Бордовый", "#943b4b")]),
@@ -17,11 +17,20 @@ FLOWERS = [
     ("gypsophila", "Гипсофила", 130, [("white", "Белый", "#f5ebdd")]),
     ("eucalyptus", "Эвкалипт", 150, [("green", "Зелёный", "#779081")]),
 ]
+
+POSTCARD_COLORS = {
+    "white": "#FFFFFF", "light-blue": "#DFF1F7", "cream": "#FFF3D9",
+    "pink": "#F8E1EA", "turquoise": "#39BCD2", "orange": "#E98248",
+}
+LEGACY_POSTCARDS = {"minimal", "floral", "celebration", "birthday", "thanks"}
+
+
 def variant(kind, name, price, color_id, color, hex_code, **details):
     return {"id": f"{kind}-{color_id}", "kind": kind, "name": name, "price": price, "color": color, "hex": hex_code, "available": True, **details}
 
+
 CATALOG = {
-    "flowers": [variant(kind, name, price, *color) for kind, name, price, colors in FLOWERS for color in colors],
+    "flowers": [variant(kind, name, price, *color, is_greenery=kind == "eucalyptus") for kind, name, price, colors in FLOWERS for color in colors],
     "packaging": [
         variant("clear", "Прозрачная плёнка", 90, "neutral", "Прозрачный", "#d9e3de"),
         variant("matte", "Матовая плёнка", 120, "cream", "Кремовый", "#e1cbb0"),
@@ -34,20 +43,15 @@ CATALOG = {
         variant("layered", "Многослойная упаковка", 220, "blue", "Голубой", "#a6bbc9"),
     ],
     "ribbons": [
-        variant("satin", "Атласная лента", 60, "white", "Белый", "#f8eedc", width=25),
-        variant("satin", "Атласная лента", 80, "pink", "Розовый", "#c47087", width=40),
-        variant("matte", "Матовая лента", 55, "green", "Зелёный", "#69826c", width=20),
-        variant("organza", "Органза", 75, "pink", "Розовый", "#e6a2b8", width=30),
-        variant("fabric", "Тканевая лента", 85, "cream", "Кремовый", "#d4b69c", width=30),
-        variant("jute", "Джутовая бечёвка", 35, "brown", "Бежевый", "#a37b53", width=5),
+        variant("satin", "Атласная лента", 0, "white", "Белый", "#f8eedc", width=25),
+        variant("satin", "Атласная лента", 0, "pink", "Розовый", "#c47087", width=40),
+        variant("matte", "Матовая лента", 0, "green", "Зелёный", "#69826c", width=20),
+        variant("organza", "Органза", 0, "pink", "Розовый", "#e6a2b8", width=30),
+        variant("fabric", "Тканевая лента", 0, "cream", "Кремовый", "#d4b69c", width=30),
+        variant("jute", "Джутовая бечёвка", 0, "brown", "Бежевый", "#a37b53", width=5),
     ],
     "postcards": [
-        {"id": key, "kind": key, "name": name, "price": price, "hex": hex_code, "available": True}
-        for key, name, price, hex_code in [
-            ("minimal", "Минималистичная", 70, "#e1d7c6"), ("floral", "Цветочная", 80, "#dfa6b2"),
-            ("celebration", "Праздничная", 80, "#dcb98a"), ("birthday", "С днём рождения", 80, "#e8c1be"),
-            ("thanks", "С благодарностью", 70, "#bcc4a8"), ("universal", "Универсальная", 60, "#c8bfd7"),
-        ]
+        {"id": "universal", "kind": "universal", "name": "Универсальная открытка", "price": 0, "hex": POSTCARD_COLORS["white"], "available": True},
     ],
 }
 Identifier = Annotated[str, Field(min_length=1, max_length=50)]
@@ -63,10 +67,17 @@ class Stem(Input):
 
 
 class Postcard(Input):
-    id: Identifier
+    id: Identifier = "universal"
     text: Annotated[str, Field(max_length=300)] = ""
-    recipient: Annotated[str, Field(max_length=70)] = ""
-    sender: Annotated[str, Field(max_length=70)] = ""
+    color: Literal["white", "light-blue", "cream", "pink", "turquoise", "orange"] = "white"
+    design: Literal["plain", "floral", "line"] = "plain"
+    recipient: Annotated[str, Field(max_length=70, exclude=True)] = ""
+    sender: Annotated[str, Field(max_length=70, exclude=True)] = ""
+
+    @field_validator("id")
+    @classmethod
+    def legacy_id(cls, value):
+        return "universal" if value in LEGACY_POSTCARDS else value
 
 
 class Bouquet(Input):
@@ -77,26 +88,51 @@ class Bouquet(Input):
     postcard: Postcard | None = None
 
 
+class StockConflict(HTTPException):
+    def __init__(self, item, stock):
+        super().__init__(409, f"Недостаточно стеблей «{item['name']} ({item['color'].lower()})». В наличии — {stock}.")
+
+
+def snapshot_composition(snapshot):
+    postcard = snapshot["postcard"]
+    card = None
+    if postcard:
+        card = tuple(postcard.get(key) for key in ("id", "text", "color", "design"))
+    return (
+        tuple(sorted((item["id"], item["quantity"]) for item in snapshot["items"])),
+        snapshot["packaging"]["id"] if snapshot["packaging"] else None,
+        snapshot["ribbon"]["id"] if snapshot["ribbon"] else None,
+        snapshot["style"],
+        card,
+    )
+
+
 def quote(bouquet: Bouquet, required=False, *, catalog=CATALOG):
     items = sorted(bouquet.items, key=lambda item: item.id)
     count = sum(item.quantity for item in items)
     if count > 51 or len({item.id for item in items}) != len(items) or (required and not count):
         raise HTTPException(422, "Добавьте от 1 до 51 стебля без повторяющихся вариантов.")
 
-    def available(category, item_id):
+    def available(category, item_id, quantity=None):
         if item_id is None:
             return None
         item = next((entry for entry in catalog[category] if entry["id"] == item_id), None)
+        if item and quantity is not None and "stock" in item and item["stock"] < quantity:
+            raise StockConflict(item, item["stock"])
         if item is None or not item["available"]:
             raise HTTPException(422, "Выбранный вариант отсутствует в каталоге.")
         return item
 
-    rows = [{**available("flowers", item.id), "quantity": item.quantity} for item in items]
+    rows = []
+    for stem in items:
+        row = {**available("flowers", stem.id, stem.quantity), "quantity": stem.quantity}
+        row.pop("stock", None)
+        rows.append(row)
     packaging = available("packaging", bouquet.packaging)
     ribbon = available("ribbons", bouquet.ribbon)
     postcard = available("postcards", bouquet.postcard.id if bouquet.postcard else None)
     if postcard:
-        postcard = {**postcard, **bouquet.postcard.model_dump()}
+        postcard = {**postcard, **bouquet.postcard.model_dump(), "hex": POSTCARD_COLORS[bouquet.postcard.color]}
     prices = {
         "flowers": sum(row["price"] * row["quantity"] for row in rows),
         "packaging": packaging["price"] if packaging else 0,
