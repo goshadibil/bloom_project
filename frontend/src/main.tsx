@@ -28,13 +28,7 @@ const examples: { title: string; caption: string; bouquet: Bouquet }[] = [
 
 function Brand() {
   return <a className="brand" href="#/" aria-label="Bloom Studio, главная">
-    <svg className="brand-mark" viewBox="0 0 42 42" aria-hidden="true">
-      <ellipse cx="20" cy="12" rx="6.3" ry="11" fill="var(--color-primary)" />
-      <ellipse cx="12" cy="21" rx="11" ry="6.3" fill="var(--color-primary)" />
-      <ellipse cx="20" cy="30" rx="6.3" ry="11" fill="var(--color-primary)" />
-      <ellipse cx="30" cy="21" rx="11" ry="6.3" fill="var(--color-accent)" />
-      <circle cx="20" cy="21" r="4.3" fill="#ffffff" />
-    </svg>
+    <img className="brand-mark" src="/media/bloom-mark.svg" alt="" />
     <span>bloom.</span>
   </a>;
 }

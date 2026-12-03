@@ -221,6 +221,27 @@ class SubmissionAndLimits(unittest.TestCase):
             self.assertEqual(capped.json()["code"], "image_account_daily_limit")
             self.assertEqual(provider.call_count, 10)
 
+    def test_florist_can_use_50_images_across_orders_within_the_site_limit(self):
+        self.florist_login()
+        with self.real_mode(AI_DAILY_IMAGES="50", AI_DAILY_IMAGES_ACCOUNT="10", AI_DAILY_IMAGES_FLORIST="50"), \
+                patch("app.ai.generate", return_value=None) as provider:
+            for _ in range(10):
+                submitted = self.submit(draft_id=str(uuid4()))
+                self.assertEqual(submitted.status_code, 201, submitted.text)
+                key = submitted.json()["key"]
+                self.assertEqual(self.action(self.florist, key, "take").status_code, 200)
+                for attempt in range(1, 6):
+                    result = self.florist.post("/api/generate", json={"order_key": key})
+                    self.assertEqual(result.status_code, 201, result.text)
+                    self.assertEqual(result.json()["image_attempts"], attempt)
+                capped = self.florist.post("/api/generate", json={"order_key": key})
+                self.assertEqual(capped.status_code, 429)
+                self.assertEqual(capped.json()["code"], "image_bouquet_limit")
+            capped = self.draft_image()
+            self.assertEqual(capped.status_code, 429)
+            self.assertEqual(capped.json()["code"], "image_daily_limit")
+            self.assertEqual(provider.call_count, 50)
+
     def test_unavailable_previous_image_falls_back_to_uploaded_reference(self):
         other_client = self.client()
         reference = f"data:image/png;base64,{self.png_reference()}"

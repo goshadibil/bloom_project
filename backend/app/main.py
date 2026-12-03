@@ -269,7 +269,8 @@ def create_app(database_url=None):
                           "Дневной лимит генераций исчерпан. Можно отправить предпросмотр.")
             if user:
                 key = f"images:account:{user.id}"
-                reserve_daily(session, day, key, int(os.getenv("AI_DAILY_IMAGES_ACCOUNT", "10")),
+                setting, default = ("AI_DAILY_IMAGES_FLORIST", "50") if role == "florist" else ("AI_DAILY_IMAGES_ACCOUNT", "10")
+                reserve_daily(session, day, key, int(os.getenv(setting, default)),
                               "image_account_daily_limit", "Дневной лимит изображений для аккаунта исчерпан.")
             else:
                 key = f"images:guest:{owner}"
