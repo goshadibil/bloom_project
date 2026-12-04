@@ -763,7 +763,7 @@ export function Visualize({ draft, catalog, update }: { draft: Draft; catalog: C
         {generationError && <p className="error" role="alert">{generationError}</p>}
         {limitReached && !generationError && <p className="helper">Лимит генераций для этого букета исчерпан.</p>}
         {canSend && !choices.length && !busy && <p className="helper">Флористу можно отправить предпросмотр конструктора.</p>}
-        <button type="button" className="button outline" disabled={!!busy || (limitReached && canSend)} onClick={() => void generate()}>
+        <button type="button" className="button outline generate-image-button" disabled={!!busy || (limitReached && canSend)} onClick={() => void generate()}>
           {busy === 'generating' ? 'Создаём изображение…' : choices.length ? 'Перегенерировать' : 'Создать изображение'}
         </button>
       </section>

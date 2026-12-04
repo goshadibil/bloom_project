@@ -816,6 +816,7 @@ select { padding-right: 28px; }
 .generation-versions .generation-chip { min-width: 36px; }
 .generation-versions [aria-pressed="true"], .image-wish-presets [aria-pressed="true"] { color: var(--color-link); background: var(--color-primary-soft); border-color: #9BDDE6; }
 .image-wish-presets .button { min-height: 34px; font-size: .84rem; }
+.generate-image-button { margin-top: 8px; }
 .gallery-permission { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 3px 8px; }
 .gallery-permission input[type="checkbox"] { appearance: auto; width: 18px; min-height: 18px; height: 18px; margin-top: 1px; accent-color: var(--color-primary-strong); }
 .gallery-permission > .helper, .gallery-permission > small { grid-column: 2; margin: 0; }
