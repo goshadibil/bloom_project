@@ -1,10 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
 import { BouquetArt, DisplayImage, PostcardMotif, StemArt } from './BouquetArt';
 import { Icon } from './Icon';
-import { bouquetReference } from './reference';
+import { ImageVersions, ImageWishes } from './ImageControls';
 import {
-  ApiError, api, bouquetsAgree, canSubmitDraft, categoryLabels, date, draftOperationId, emptyCard, errorMessage,
-  finishDraftSubmission, MAX_STEMS, money, navigate, recordGenerationAttempt, renewDraftOperation,
+  allowsGalleryPublication, ApiError, api, bouquetsAgree, canSubmitDraft, canUseGenerationFallback, categoryLabels,
+  draftOperationId, emptyCard, errorMessage, finishDraftSubmission, MAX_STEMS, money, navigate, orderedGenerations,
+  recordGenerationAttempt, renewDraftOperation,
   postcardColors, postcardDesigns, preview,
   type Bouquet, type Card, type Catalog, type Category, type Draft, type Generation, type Mode, type Order, type Snapshot, type Variant,
 } from './data';
@@ -633,18 +634,11 @@ export function CartPage({ draft, catalog, update, reloadCatalog }: {
 const generationRequests = new Map<string, Promise<Generation>>();
 const submissionRequests = new Map<string, Promise<Order>>();
 
-export async function optionalBouquetReference(container: HTMLElement | null) {
-  const svg = container?.querySelector<SVGSVGElement>('svg.bouquet-art');
-  if (!svg) return undefined;
-  try { return await bouquetReference(svg); }
-  catch { return undefined; }
-}
-
-export function Visualize({ draft, catalog, update, mode = 'demo' }: { draft: Draft; catalog: Catalog; update: UpdateDraft; mode?: Mode }) {
+export function Visualize({ draft, catalog, update }: { draft: Draft; catalog: Catalog; update: UpdateDraft }) {
   const snapshot = useMemo(() => preview(draft.bouquet, catalog), [draft.bouquet, catalog]);
   const composition = generationCompositionKey(draft.bouquet);
   const draftId = draftOperationId(draft);
-  const choices = draft.generations.filter(version => bouquetsAgree(version.snapshot, draft.bouquet));
+  const choices = orderedGenerations(draft.generations.filter(version => bouquetsAgree(version.snapshot, draft.bouquet)));
   const canSend = canSubmitDraft(draft, composition);
   const quota = draft.imageQuota;
   const [previewComposition, setPreviewComposition] = useState<string | null>(null);
@@ -656,13 +650,12 @@ export function Visualize({ draft, catalog, update, mode = 'demo' }: { draft: Dr
   const [stockConflict, setStockConflict] = useState(false);
   const [limitDraftId, setLimitDraftId] = useState('');
   const operationLock = useRef(false);
-  const reference = useRef<HTMLDivElement>(null);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const generation = previewComposition === composition ? undefined : (choices.find(version => version.id === draft.selected) ?? choices[0]);
+  const generation = previewComposition === composition ? undefined : (choices.find(version => version.id === draft.selected) ?? choices.at(-1));
   const limitReached = limitDraftId === draftId || (!!quota && quota.attempts >= quota.limit);
   const renewOperation = () => {
     const nextOperation = crypto.randomUUID();
@@ -684,10 +677,11 @@ export function Visualize({ draft, catalog, update, mode = 'demo' }: { draft: Dr
     setSendError('');
     setStockConflict(false);
     const imageId = generation?.id ?? null;
-    const imageIds = imageId ? [...new Set([imageId, ...choices.map(version => version.id)])].slice(0, 16) : [];
+    const imageIds = imageId ? [...new Set([imageId, ...[...choices].reverse().map(version => version.id)])].slice(0, 16) : [];
     const submit = async () => {
       const submitWithImages = (images: string[]) => api<Order>('/orders', {
         draft_id: draftId, bouquet: draft.bouquet, image_id: imageId, image_ids: images, comment,
+        publish_in_gallery: allowsGalleryPublication(draft),
       });
       try {
         return await submitWithImages(imageIds);
@@ -723,14 +717,10 @@ export function Visualize({ draft, catalog, update, mode = 'demo' }: { draft: Dr
     setGenerationError('');
     setStockConflict(false);
     const key = JSON.stringify([draftId, composition, wishes]);
-    const request = generationRequests.get(key) ?? (async () => {
-      const referenceImage = mode === 'real' ? await optionalBouquetReference(reference.current) : undefined;
-      const oldImage = [generation, ...choices].find(version => version?.mode === 'real' && version.has_image);
-      return api<Generation>('/generate', {
-        draft_id: draftId, bouquet: draft.bouquet, wishes,
-        reference_image: referenceImage, previous_image_id: oldImage?.id,
-      });
-    })();
+    const oldImage = [generation, ...[...choices].reverse()].find(version => version?.mode === 'real' && version.has_image);
+    const request = generationRequests.get(key) ?? api<Generation>('/generate', {
+      draft_id: draftId, bouquet: draft.bouquet, wishes, previous_image_id: oldImage?.id,
+    });
     generationRequests.set(key, request);
     try {
       const result = await request;
@@ -741,7 +731,7 @@ export function Visualize({ draft, catalog, update, mode = 'demo' }: { draft: Dr
         renewOperation();
         setGenerationError('Сеанс черновика обновлён. Запустите генерацию ещё раз.');
       } else {
-        if (!(reason instanceof ApiError) || reason.code !== 'image_in_progress') {
+        if (canUseGenerationFallback(reason)) {
           update(current => recordGenerationAttempt(current, draftId, composition));
         }
         recordError(reason, 'generating');
@@ -764,22 +754,12 @@ export function Visualize({ draft, catalog, update, mode = 'demo' }: { draft: Dr
     <div className="detail-grid">
       <section>
         <DisplayImage snapshot={snapshot} generation={generation} />
-        {mode === 'real' && <div ref={reference} hidden><BouquetArt snapshot={snapshot} dressed /></div>}
-        {choices.length > 0 && <label className="generation-choice">Версия визуализации
-          <select value={generation?.id ?? ''} disabled={!!busy} onChange={event => {
-            const value = event.target.value || null;
-            setPreviewComposition(value ? null : composition);
-            setSendError('');
-            update(current => ({ ...current, selected: value }));
-          }}>
-            <option value="">Предпросмотр конструктора</option>
-            {choices.map((version, index) => <option key={version.id} value={version.id}>
-              {choices.length - index} · {date(version.created)}{version.wishes ? ' · ' + version.wishes.slice(0, 40) : ''}
-            </option>)}
-          </select>
-        </label>}
-        <label>Пожелания к изображению<textarea rows={2} maxLength={800} placeholder="Например, компактнее расположить цветы"
-          value={wishes} onChange={event => setWishes(event.target.value)} /></label>
+        <ImageVersions options={choices} selected={generation?.id} disabled={!!busy} onSelect={id => {
+          setPreviewComposition(id ? null : composition);
+          setSendError('');
+          update(current => ({ ...current, selected: id || null }));
+        }} />
+        <ImageWishes value={wishes} onChange={setWishes} disabled={!!busy} />
         {generationError && <p className="error" role="alert">{generationError}</p>}
         {limitReached && !generationError && <p className="helper">Лимит генераций для этого букета исчерпан.</p>}
         {canSend && !choices.length && !busy && <p className="helper">Флористу можно отправить предпросмотр конструктора.</p>}
@@ -793,6 +773,16 @@ export function Visualize({ draft, catalog, update, mode = 'demo' }: { draft: Dr
         <Composition snapshot={snapshot} />
         <label>Комментарий флористу<textarea rows={2} maxLength={800} placeholder="Что важно учесть при сборке?"
           value={comment} onChange={event => setComment(event.target.value)} /></label>
+        <label className="gallery-permission">
+          <input type="checkbox" checked={allowsGalleryPublication(draft)} disabled={!!busy}
+            onChange={event => {
+              const publishInGallery = event.target.checked;
+              update(current => ({ ...current, publishInGallery }));
+            }} />
+          <span>Разрешаю показать букет в «Последних работах»
+            <small>После принятия флористом в галерее могут появиться изображение и проверенное пожелание.</small>
+          </span>
+        </label>
         {sendError && <p className="error" role="alert">{sendError}</p>}
         {stockConflict && <a className="text-button" href="#/cart">Изменить состав</a>}
         <button type="button" className="button primary wide" disabled={!!busy || !canSend} onClick={send}>

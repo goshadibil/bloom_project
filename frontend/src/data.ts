@@ -29,7 +29,7 @@ export type Contact = { name: string; phone: string; address: string };
 export type Order = {
   key: string; number: string; status: Status; created: string; snapshot: Snapshot; active_image: string | null;
   proposal_image: string | null; history: History[]; images: Generation[]; claimed: boolean; comment: string; contact: Contact | null;
-  image_attempts?: number; image_limit?: number;
+  image_attempts?: number; image_limit?: number; publish_in_gallery?: boolean;
 };
 export type ChatLine = { role: 'buyer' | 'florist'; text: string };
 export type Draft = {
@@ -44,6 +44,7 @@ export type Draft = {
   submissionId?: string;
   generationAttempts?: string[];
   imageQuota?: { attempts: number; limit: number };
+  publishInGallery?: boolean;
 };
 
 export const MAX_STEMS = 51;
@@ -112,6 +113,13 @@ export const bouquetsAgree = (snapshot: Snapshot, bouquet: Bouquet) =>
     (snapshot.postcard?.recipient ?? '') === (bouquet.postcard.recipient ?? '').trim()));
 
 export const draftOperationId = (draft: Draft) => draft.submissionId ?? draft.id;
+export const allowsGalleryPublication = (draft: Draft) => draft.publishInGallery ?? true;
+
+export function orderedGenerations(versions: Generation[]) {
+  return [...new Map(versions.map(version => [version.id, version])).values()].sort((a, b) =>
+    new Date(a.created).valueOf() - new Date(b.created).valueOf() || a.id.localeCompare(b.id),
+  );
+}
 
 export const canSubmitDraft = (draft: Draft, composition: string) =>
   draft.bouquet.items.length > 0 && (
@@ -141,7 +149,7 @@ export function finishDraftSubmission(draft: Draft, operation: string, nextOpera
   if (renewed === draft || !bouquetsAgree(accepted, draft.bouquet)) return renewed;
   return {
     ...renewed, bouquet: emptyBouquet(),
-    generations: [], selected: null, chat: [], budget: null,
+    generations: [], selected: null, chat: [], budget: null, publishInGallery: undefined,
   };
 }
 
@@ -181,6 +189,12 @@ export class ApiError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export function canUseGenerationFallback(reason: unknown) {
+  if (!(reason instanceof ApiError)) return true;
+  if (reason.code === 'image_wish_scope' || reason.code === 'image_wish_composition') return false;
+  return reason.status < 400 || reason.status === 429 || reason.status >= 500;
 }
 
 export async function api<T>(path: string, payload?: object): Promise<T> {

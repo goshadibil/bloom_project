@@ -124,31 +124,37 @@ export function BouquetArt({ snapshot, dressed = false, variation = '', home = f
       </linearGradient>
     </defs>
     <ellipse cx="183" cy="322" rx={dressed ? 95 : 81} ry="12" fill="#426478" opacity=".11" />
-    {wrap && <path d="M167 288L67 143Q102 149 122 131L161 169L221 119L288 157L199 287Z" fill={wrapColor} opacity={wrap.kind === 'clear' ? '.38' : '.9'} />}
+    {wrap && <path d="M173 298C135 258 95 212 70 154Q95 161 119 145Q146 170 165 159Q193 146 218 134Q253 150 292 147C267 217 228 269 201 298Z" fill={wrapColor} opacity={wrap.kind === 'clear' ? '.38' : '.9'} />}
     {!dressed && <ellipse cx="180" cy="230" rx="47" ry="9" fill="#597d73" opacity=".35" />}
     <g>
-      {plants.map(({ key, x, y, scale, rotation, variant }) => {
+      {plants.map(({ key, x, y, scale, rotation, variant, extension, stemWidth, stemColor }) => {
         const tile = photoTiles.get(variant.id);
+        const join = -extension - 8 * scale;
         return <g key={key} className="bouquet-stem" data-stem-id={key}
-          transform={`translate(${x} ${y}) rotate(${rotation}) scale(${scale})`}>
-          {tile
-            ? <StemPhoto tile={tile} x={-tile.bounds[3]} y={-tile.bounds[4]} size={TILE_SIZE} />
-            : <g transform="translate(-49 -103)"><StemDrawing variant={variant} id={drawingId + key} /></g>}
+          transform={`translate(${x} ${y}) rotate(${rotation})`}>
+          <path d={`M0 0V${join}`} fill="none" stroke={stemColor} strokeWidth={stemWidth} strokeLinecap="round" />
+          <path d={`M${-stemWidth * .16} -1V${join}`} fill="none" stroke="#f8efba" opacity=".22" strokeWidth={stemWidth * .22} />
+          <g transform={`translate(0 ${-extension}) scale(${scale})`}>
+            {tile
+              ? <StemPhoto tile={tile} x={-tile.bounds[3]} y={-tile.bounds[4]} size={TILE_SIZE} />
+              : <g transform="translate(-49 -103)"><StemDrawing variant={variant} id={drawingId + key} /></g>}
+          </g>
         </g>;
       })}
     </g>
-    {wrap && <g opacity={wrap.kind === 'clear' ? '.56' : wrap.kind === 'translucent' ? '.77' : '1'}>
-      <path d="M172 294L72 164L149 191L184 227L279 157L201 298Z" fill={`url(#${drawingId}wrap)`} />
-      <path d="M172 294L149 191L185 227L201 298Z" fill={wrapColor} opacity=".68" />
-      <path d="M279 157L185 227L201 298Z" fill="#fff5ec" opacity=".34" />
+    {wrap && <g opacity={wrap.kind === 'clear' ? '.52' : wrap.kind === 'translucent' ? '.74' : '.98'}>
+      <path d="M173 301C141 269 105 212 75 158Q130 176 181 222Q238 195 289 153C258 224 222 275 202 301Q186 307 173 301Z" fill={`url(#${drawingId}wrap)`} />
+      <path d="M75 158Q121 183 142 201Q155 245 184 305L173 301C138 270 109 217 75 158Z" fill={wrapColor} opacity=".58" />
+      <path d="M289 153Q253 196 218 209L185 305Q199 305 202 301C231 269 264 215 289 153Z" fill="#fffafa" opacity=".3" />
+      <path d="M181 222Q197 252 185 300" fill="none" stroke={wrapColor} strokeWidth="1.25" opacity=".61" />
     </g>}
     {ribbon && <g fill={tieColor} stroke="#6b554d" strokeOpacity=".25">
-      <path d="M166 263Q178 277 199 263L199 270Q178 281 166 271Z" />
+      <path d={wrap ? 'M153 263Q183 276 213 263L210 273Q182 286 157 273Z' : 'M172 264Q183 269 192 264L194 272Q181 277 170 271Z'} />
       {snapshot.style === 'bow' && <>
-        <path d="M181 270Q153 245 148 260Q145 276 181 270ZM185 270Q213 244 216 260Q217 276 185 270Z" />
-        <path d="M183 272Q166 291 165 306L156 302Q158 281 181 270ZM186 271Q205 287 209 301L200 307Q196 291 183 273Z" />
+        <path d="M181 273Q154 250 148 262Q145 277 181 273ZM185 273Q211 250 216 262Q220 274 185 273Z" />
+        <path d="M183 275Q166 291 165 306L156 302Q158 283 181 273ZM186 275Q205 287 209 301L200 307Q196 291 183 276Z" />
       </>}
-      <ellipse cx="183" cy="269" rx="6" ry="5" />
+      <ellipse cx="183" cy="272" rx="6" ry="5" />
     </g>}
     {!dressed && <g>
       <path d="M133 230Q137 254 123 280Q108 312 153 319Q181 327 216 319Q247 312 237 283Q221 252 227 230Q180 241 133 230Z" fill={`url(#${drawingId}vase)`} fillOpacity=".87" />

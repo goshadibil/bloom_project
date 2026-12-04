@@ -100,6 +100,20 @@ class GalleryGeneration(Base):
     publishable: Mapped[bool]
 
 
+class GalleryVerifiedGeneration(Base):
+    __tablename__ = "gallery_verified_generations"
+    id: Mapped[str] = mapped_column(ForeignKey("generations.id"), primary_key=True)
+    caption: Mapped[str | None]
+
+
+class GalleryPublication(Base):
+    __tablename__ = "gallery_publications"
+    order_key: Mapped[str] = mapped_column(ForeignKey("orders.key"), primary_key=True)
+    allowed: Mapped[bool]
+    accepted: Mapped[str | None] = mapped_column(index=True)
+    legacy: Mapped[bool] = mapped_column(default=False)
+
+
 class GalleryEntry(Base):
     __tablename__ = "gallery_entries"
     id: Mapped[str] = mapped_column(primary_key=True)

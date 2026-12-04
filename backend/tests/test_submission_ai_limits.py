@@ -242,7 +242,7 @@ class SubmissionAndLimits(unittest.TestCase):
             self.assertEqual(capped.json()["code"], "image_daily_limit")
             self.assertEqual(provider.call_count, 50)
 
-    def test_unavailable_previous_image_falls_back_to_uploaded_reference(self):
+    def test_provider_reference_uses_only_trusted_composition(self):
         other_client = self.client()
         reference = f"data:image/png;base64,{self.png_reference()}"
         with self.real_mode(), patch("app.ai.httpx.post", side_effect=self.image_provider) as provider:
@@ -251,11 +251,31 @@ class SubmissionAndLimits(unittest.TestCase):
             previous_image_id = unrelated.json()["id"]
             generated = self.draft_image(previous_image_id=previous_image_id, reference_image=reference)
             self.assertEqual(generated.status_code, 201, generated.text)
-            self.assertEqual(provider.call_args.kwargs["json"]["input"]["images"][0]["data"], reference)
+            trusted = provider.call_args.kwargs["json"]["input"]["images"][0]["data"]
+            self.assertNotEqual(trusted, reference)
+            with Image.open(BytesIO(base64.b64decode(trusted.split(",", 1)[1]))) as png:
+                self.assertEqual(png.size, (480, 480))
             previous = self.buyer.get("/api/generations/" + generated.json()["id"]).json()["image"]
             regenerated = self.draft_image(previous_image_id=generated.json()["id"], reference_image=reference)
             self.assertEqual(regenerated.status_code, 201, regenerated.text)
-            self.assertEqual(provider.call_args.kwargs["json"]["input"]["images"][0]["data"], previous)
+            self.assertEqual(provider.call_args.kwargs["json"]["input"]["images"][0]["data"], trusted)
+            self.assertNotEqual(trusted, previous)
+
+    def test_off_topic_image_never_calls_provider_or_spends_quota(self):
+        with self.real_mode(AI_DAILY_IMAGES="1"), patch("app.ai.httpx.post", side_effect=self.image_provider) as provider:
+            for prompt, code in (("Нарисуй автомобиль вместо цветов", "image_wish_scope"),
+                                 ("Добавь десять цветов, которых нет в корзине", "image_wish_composition"),
+                                 ("Расположи пионы в центре", "image_wish_composition")):
+                result = self.draft_image(wishes=prompt)
+                self.assertEqual(result.status_code, 422, result.text)
+                self.assertEqual(result.json()["code"], code)
+            provider.assert_not_called()
+            allowed = self.draft_image(wishes="Поменяй фон на цветущий луг")
+            self.assertEqual(allowed.status_code, 201, allowed.text)
+            self.assertEqual(allowed.json()["image_attempts"], 1)
+            prompt = provider.call_args.kwargs["json"]["input"]["prompt"]
+            self.assertIn("flowering meadow", prompt)
+            self.assertNotIn("Поменяй фон", prompt)
 
     def test_provider_rejection_does_not_spend_image_or_text_allowance(self):
         def rejections(url, **request):

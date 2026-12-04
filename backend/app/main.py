@@ -25,8 +25,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as Database
 
 from . import ai, gallery
+from .ai_scope import ImageWishError, image_description, image_wish, postcard_topic, scoped_advice
 from .catalog import Bouquet, CATALOG, Input, StockConflict, quote, snapshot_composition
-from .db import IMAGE_QUOTA_TIMEZONE, Base, CatalogEntry, DailyQuota, DraftSubmission, FlowerStock, GalleryGeneration, Generation, ImageUsage, Order, Session, User
+from .db import IMAGE_QUOTA_TIMEZONE, Base, CatalogEntry, DailyQuota, DraftSubmission, FlowerStock, GalleryVerifiedGeneration, Generation, ImageUsage, Order, Session, User
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
@@ -75,6 +76,7 @@ class Submit(Input):
     image_ids: Annotated[list[str], Field(max_length=16)] = Field(default_factory=list)
     comment: Message = ""
     draft_id: UUID | None = None
+    publish_in_gallery: Annotated[bool, Field(strict=True)] = True
 
 
 class Contact(Input):
@@ -177,6 +179,7 @@ def create_app(database_url=None):
                 "claimed": order.owner is not None, "images": [generation_data(item) for item in
                 session.scalars(select(Generation).where(Generation.id.in_(ids)).order_by(Generation.created.desc()))],
                 "image_attempts": usage.used if usage else 0, "image_limit": image_limit(),
+                "publish_in_gallery": gallery.publication_allowed(session, order.key),
             })
         return result
 
@@ -362,10 +365,10 @@ def create_app(database_url=None):
             return gallery.gallery_cards(session)
 
     @app.get("/api/gallery/{entry_id}/image", response_class=Response)
-    def public_gallery_image(entry_id: str):
+    def public_gallery_image(entry_id: str, v: str | None = None):
         if KEY.fullmatch(entry_id):
             with db() as session:
-                photo = gallery.gallery_photo(session, entry_id)
+                photo = gallery.gallery_photo(session, entry_id, v)
             if photo:
                 return Response(photo, media_type="image/png")
         raise HTTPException(404, "Фото букета недоступно.")
@@ -384,10 +387,16 @@ def create_app(database_url=None):
         with db() as session:
             catalog_now = live_catalog(session)
         quote(payload.bouquet, catalog=catalog_now)
-        budget = ai.budget_from(payload.message) or payload.budget
+        history = [{"role": turn.role, "text": text} for turn in payload.history
+                   if (text := scoped_advice(turn.text, followup=True))]
+        scoped = scoped_advice(payload.message, followup=bool(history or payload.bouquet.items))
+        budget = ai.budget_from(scoped) or payload.budget
+        if not scoped:
+            return {"mode": ai.mode(), "message": "Помогу с цветами, оформлением и поздравлениями для букета.",
+                    "budget": budget, "bouquet": None}
         with text_request(request) as reserve:
-            message, proposal = ai.advice(payload.bouquet, payload.message, budget, catalog=catalog_now,
-                                          history=[turn.model_dump() for turn in payload.history], before_request=reserve)
+            message, proposal = ai.advice(payload.bouquet, scoped, budget, catalog=catalog_now,
+                                          history=history, before_request=reserve)
         if proposal:
             with db() as session:
                 quote_current(session, proposal)
@@ -395,8 +404,11 @@ def create_app(database_url=None):
 
     @app.post("/api/postcard-text")
     def postcard(payload: Greeting, request: Request):
+        topic = postcard_topic(payload.message)
+        if not topic:
+            raise APIError(422, "postcard_topic", "Укажите повод или добавьте черновик поздравления для открытки.")
         with text_request(request) as reserve:
-            return {"text": ai.postcard_text(payload.message, before_request=reserve), "mode": ai.mode()}
+            return {"text": ai.postcard_text(topic, before_request=reserve), "mode": ai.mode()}
 
     @app.post("/api/register", status_code=201)
     def register(payload: Credentials, response: Response):
@@ -447,6 +459,10 @@ def create_app(database_url=None):
 
     @app.post("/api/generate", status_code=201)
     def generate(payload: GenerationInput, request: Request, response: Response):
+        try:
+            wish = image_wish(payload.wishes)
+        except ImageWishError as err:
+            raise APIError(422, err.code, str(err)) from None
         owner = visitor(request, response)
         current_mode = ai.mode()
         if payload.reference_image:
@@ -475,21 +491,21 @@ def create_app(database_url=None):
             else:
                 raise HTTPException(422, "Добавьте цветы перед генерацией.")
 
-            previous_image = None
-            publishable_image = not payload.wishes or bool(gallery.public_wishes(payload.wishes))
+            if (wish.focus and all(row["kind"] != wish.focus for row in snapshot["items"]) or
+                    wish.decoration == "wrap" and not snapshot["packaging"] or
+                    wish.decoration == "ribbon" and not snapshot["ribbon"]):
+                err = ImageWishError(composition=True)
+                raise APIError(422, err.code, str(err))
             if payload.previous_image_id:
                 previous = get_image(session, payload.previous_image_id, owner=owner, order=order, required=False)
                 if previous and (not order or previous.id in order.images or previous.owner == owner):
                     if snapshot_composition(previous.snapshot) != snapshot_composition(snapshot):
                         raise HTTPException(422, "Предыдущая визуализация относится к другому составу.")
-                    previous_image = previous.image
-                    if previous_image:
-                        publishable_image = publishable_image and gallery.previous_image_publishable(session, previous)
             ai.validate_provider("image")
             attempts, lease, charges = reserve_image(session, bouquet, role, current_mode, owner, user)
 
         try:
-            image = ai.generate(snapshot, payload.wishes, reference_image=payload.reference_image, previous_image=previous_image)
+            image = ai.generate(snapshot, wish)
         except Exception as exc:
             with db() as session:
                 finish_image(session, bouquet, role, lease, charges, refund=isinstance(exc, ai.ProviderRejected))
@@ -504,7 +520,7 @@ def create_app(database_url=None):
             session.add(item)
             if current_mode == "real" and image:
                 session.flush()
-                session.add(GalleryGeneration(id=item.id, publishable=publishable_image))
+                session.add(GalleryVerifiedGeneration(id=item.id, caption=image_description(wish)[1] or None))
             finish_image(session, bouquet, role, lease, charges)
             session.commit()
             return {**generation_data(item), "image_attempts": attempts, "image_limit": image_limit()}
@@ -543,8 +559,9 @@ def create_app(database_url=None):
                 created=created, history=[{"status": "submitted", "message": payload.comment, "at": created, "role": "buyer"}],
             )
             session.add(order)
+            session.flush()
+            gallery.set_publication(session, order.key, payload.publish_in_gallery)
             if draft:
-                session.flush()
                 draft.order_key = order.key
             session.commit()
             return order_data(session, order)
@@ -649,7 +666,7 @@ def create_app(database_url=None):
                     if stock.rowcount != 1:
                         current_stock = session.scalar(select(FlowerStock.quantity).where(FlowerStock.id == variant_id))
                         raise StockConflict(item, current_stock or 0)
-                gallery.add_entry(session, order.key, order.active_image, changes["history"][-1]["at"])
+            gallery.record_transition(session, order.key, action_name, changes.get("active_image", order.active_image), changes["history"][-1]["at"])
             session.commit()
             session.refresh(order)
             return order_data(session, order, show_contact=not florist_action, image_role="florist" if florist_action else "buyer")

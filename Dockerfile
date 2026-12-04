@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/app /app/backend/app
 COPY docker-start.py /app/docker-start.py
 COPY --from=frontend /build/dist /app/frontend/dist
+COPY frontend/src/plantAtlas.json /app/frontend/src/plantAtlas.json
 RUN mkdir /data && chown 10001:10001 /data
 USER 10001:10001
 WORKDIR /app/backend

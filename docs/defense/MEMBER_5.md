@@ -2,9 +2,9 @@
 
 **Четыре минуты.** «После отправки заявку получает флорист. Он сверяет состав, принимает вариант или предлагает альтернативу. После подтверждения покупатель оформляет заказ, и в учебном сценарии заявка считается завершённой».
 
-**В браузере.** Открыть общую очередь, взять заявку, согласовать букет. Вернуться к покупателю, заполнить тестовые контакты, оформить заказ и открыть галерею. Если использовалась резервная заявка, прямо сказать об этом.
+**В браузере.** Открыть общую очередь и взять заявку. Переключиться на главную и показать, как разрешённая работа появляется после принятия. Согласовать букет, вернуться к покупателю, заполнить тестовые контакты и оформить заказ. Если использовалась резервная заявка, прямо сказать об этом.
 
-**В IDE.** `frontend/src/Orders.tsx` — `OrdersList` и `OrderPage`. `backend/app/main.py` — `florist_orders`, `action`. API `GET /api/florist/orders`, `POST /api/orders/{order_key}/action` и `GET /api/gallery`. `backend/tests/test_flow.py` и `backend/tests/test_submission_ai_limits.py` — проверка сценариев, квот и повторной отправки. `Dockerfile` и `docker-start.py` — сборка и запуск.
+**В IDE.** `frontend/src/Orders.tsx` — `OrdersList` и `OrderPage`. `backend/app/main.py` — `florist_orders`, `action`. `backend/app/gallery.py` готовит безопасные публичные карточки. API `GET /api/florist/orders`, `POST /api/orders/{order_key}/action` и `GET /api/gallery`. `backend/tests/test_flow.py` и `backend/tests/test_submission_ai_limits.py` — проверка сценариев, квот и повторной отправки. `Dockerfile` и `docker-start.py` — сборка и запуск.
 
 **Термины.** Статус — текущий этап заявки. Volume — постоянный диск для SQLite. Автодеплой — сборка версии после появления коммита в ветке main.
 

@@ -36,8 +36,10 @@ test('каждое растение целиком помещается в ка�
         ok(stemX > paperLeft && stemX < paperRight, `${plant.key} проходит мимо упаковки`);
       }
       for (const x of [plant.left, plant.right]) for (const y of [plant.top, plant.bottom]) {
-        const viewX = plant.x + plant.scale * (x * Math.cos(angle) - y * Math.sin(angle));
-        const viewY = plant.y + plant.scale * (x * Math.sin(angle) + y * Math.cos(angle));
+        const localX = x * plant.scale;
+        const localY = y * plant.scale - plant.extension;
+        const viewX = plant.x + localX * Math.cos(angle) - localY * Math.sin(angle);
+        const viewY = plant.y + localX * Math.sin(angle) + localY * Math.cos(angle);
         ok(viewX > 16 && viewX < 344, `${plant.key} выходит за боковой край`);
         ok(viewY > 16 && viewY < 344, `${plant.key} выходит за верхний или нижний край`);
       }
@@ -53,7 +55,7 @@ test('число и порядок соседних стеблей не сдви
   const before = layout.layoutPlants(itemsFor(9));
   const after = layout.layoutPlants(itemsFor(25).reverse());
   const oldKeys = new Set(before.map(plant => plant.key));
-  const transforms = (plants: typeof before) => plants.map(({ key, x, y, scale, rotation }) => ({ key, x, y, scale, rotation }));
+  const transforms = (plants: typeof before) => plants.map(({ key, x, y, scale, rotation, extension }) => ({ key, x, y, scale, rotation, extension }));
   deepEqual(transforms(after.filter(plant => oldKeys.has(plant.key))), transforms(before));
 });
 
@@ -61,4 +63,15 @@ test('раскладка демовизуализации воспроизвод
   const items = itemsFor(5);
   deepEqual(layout.layoutPlants(items, 'variation-a'), layout.layoutPlants([...items].reverse(), 'variation-a'));
   ok(layout.layoutPlants(items, 'variation-a').some((plant, index) => plant.x !== layout.layoutPlants(items, 'variation-b')[index].x));
+});
+
+test('бутон розы меньше на 30 процентов, а открытая часть стебля длиннее примерно в полтора раза', () => {
+  const [rose] = layout.layoutPlants([{ ...itemsFor(1)[0], quantity: 1 }]);
+  const originalScale = rose.scale + rose.extension / -rose.top;
+  equal(Number((rose.scale / originalScale).toFixed(2)), .70);
+  const cos = Math.cos(rose.rotation * Math.PI / 180);
+  const baseOfPetals = -163;
+  const previous = 230 - (rose.y + baseOfPetals * originalScale * cos);
+  const current = 230 - (rose.y + (baseOfPetals * rose.scale - rose.extension) * cos);
+  ok(current / previous > 1.4 && current / previous < 1.6);
 });

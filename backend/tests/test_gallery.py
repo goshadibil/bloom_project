@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from PIL import Image, PngImagePlugin
@@ -50,13 +51,14 @@ class PublicGallery(unittest.TestCase):
         Image.new("RGB", (6, 8), color).save(png, "PNG", pnginfo=metadata)
         return "data:image/png;base64," + base64.b64encode(png.getvalue()).decode("ascii")
 
-    def order(self, *, bouquet=None, image_id=None):
+    def order(self, *, bouquet=None, image_id=None, take=True, **details):
         result = self.buyer.post("/api/orders", json={
-            "bouquet": bouquet or self.bouquet, "image_id": image_id, "comment": "Доставить Ивану Петрову",
+            "bouquet": bouquet or self.bouquet, "image_id": image_id, "comment": "Доставить Ивану Петрову", **details,
         })
         self.assertEqual(result.status_code, 201, result.text)
         order = result.json()
-        self.action(self.florist, order, "take")
+        if take:
+            self.action(self.florist, order, "take")
         return order
 
     def action(self, client, order, action, **data):
@@ -78,18 +80,32 @@ class PublicGallery(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.text)
         return result.json()
 
+    def verify_generation(self, generation_id, caption):
+        with sqlite3.connect(self.database_path) as db:
+            db.execute("INSERT OR REPLACE INTO gallery_verified_generations (id, caption) VALUES (?, ?)", (generation_id, caption))
+
     def test_completed_anonymous_order_exposes_only_accepted_final_image_and_safe_wishes(self):
-        draft = self.generate(self.buyer, bouquet=self.bouquet, wishes="Черновая композиция", image=self.png("blue"))
-        order = self.order(image_id=draft)
-        final = self.generate(self.florist, order_key=order["key"], wishes="Собрать стебли чуть свободнее", image=self.png("red"))
-        self.action(self.florist, order, "propose", image_id=final, message="Новая версия")
-        self.action(self.buyer, order, "accept")
+        draft = self.generate(self.buyer, bouquet=self.bouquet, wishes="Компактнее", image=self.png("blue"))
+        self.verify_generation(draft, "Компактная композиция")
+        order = self.order(image_id=draft, take=False)
         self.assertEqual(self.gallery(), [])
+        self.action(self.florist, order, "take")
+        initial, = self.gallery()
+        self.assertEqual(initial["wishes"], "Компактная композиция")
+        final = self.generate(self.florist, order_key=order["key"], wishes="Собрать стебли чуть свободнее", image=self.png("red"))
+        self.verify_generation(final, "Свободная композиция")
+        self.action(self.florist, order, "propose", image_id=final, message="Новая версия")
+        self.assertEqual(self.gallery(), [initial])
+        self.action(self.buyer, order, "accept")
+        accepted, = self.gallery()
+        self.assertEqual(accepted["id"], initial["id"])
+        self.assertNotEqual(accepted["image_url"], initial["image_url"])
+        self.assertEqual(self.public.get(initial["image_url"]).status_code, 404)
         self.action(self.buyer, order, "checkout", contact=self.contact)
 
         item, = self.gallery()
         self.assertEqual(set(item), {"id", "image_url", "image_kind", "wishes", "wishes_hidden", "items", "packaging", "ribbon", "style"})
-        self.assertEqual(item["wishes"], "Собрать стебли чуть свободнее")
+        self.assertEqual(item["wishes"], "Свободная композиция")
         self.assertFalse(item["wishes_hidden"])
         self.assertEqual(item["image_kind"], "final")
         self.assertEqual(item["items"][0]["id"], "rose-pink")
@@ -105,17 +121,18 @@ class PublicGallery(unittest.TestCase):
         self.assertEqual(self.public.get(f"/api/gallery/{draft}/image").status_code, 404)
         self.assertEqual(self.public.get(f"/api/orders/{item['id']}").status_code, 404)
 
-    def test_gallery_keeps_six_latest_checkout_events_including_anonymous(self):
+    def test_gallery_keeps_six_latest_first_takes_and_returns_oldest_first(self):
         orders = []
         for amount in range(1, 8):
             flower = "rose-pink" if amount % 2 else "rose-white"
-            order = self.order(bouquet={"items": [{"id": flower, "quantity": amount}]})
-            resulting = self.action(self.florist, order, "approve")
-            orders.append(resulting)
+            orders.append(self.order(bouquet={"items": [{"id": flower, "quantity": amount}]}, take=False))
         for order in reversed(orders):
+            self.action(self.florist, order, "take")
+        for order in orders:
+            self.action(self.florist, order, "approve")
             self.action(self.buyer, order, "checkout", contact=self.contact)
         items = self.gallery()
-        self.assertEqual([item["items"][0]["quantity"] for item in items], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([item["items"][0]["quantity"] for item in items], [6, 5, 4, 3, 2, 1])
         self.assertTrue(all(item["image_kind"] == "unavailable" for item in items))
 
     def test_public_wishes_omit_profanity_pii_and_unknown_text_but_keep_the_demo_preview(self):
@@ -129,11 +146,15 @@ class PublicGallery(unittest.TestCase):
         for index, (input_text, expected) in enumerate(cases):
             with self.subTest(wishes=input_text):
                 bouquet = {"items": [{"id": "rose-pink", "quantity": index + 1}]}
-                preview = self.generate(self.buyer, bouquet=bouquet, wishes=input_text)
+                preview = self.generate(self.buyer, bouquet=bouquet, wishes="Компактнее")
                 order = self.order(bouquet=bouquet, image_id=preview)
                 self.action(self.florist, order, "approve")
                 self.action(self.buyer, order, "checkout", contact=self.contact)
-                newest = self.gallery()[0]
+                with sqlite3.connect(self.database_path) as db:
+                    db.execute("DELETE FROM gallery_publications WHERE order_key=?", (order["key"],))
+                    db.execute("UPDATE generations SET wishes=? WHERE id=?", (input_text, preview))
+                with TestClient(create_app(self.database_url)) as restarted:
+                    newest = self.gallery(restarted)[-1]
                 self.assertEqual(newest["wishes"], expected)
                 self.assertEqual(newest["wishes_hidden"], expected is None)
                 self.assertEqual(newest["image_kind"], "demo")
@@ -144,11 +165,14 @@ class PublicGallery(unittest.TestCase):
         order = self.order(image_id=historical)
         self.action(self.florist, order, "approve")
         self.action(self.buyer, order, "checkout", contact=self.contact)
+        previous, = self.gallery()
         with sqlite3.connect(self.database_path) as db:
             db.execute("UPDATE generations SET mode='real', image=? WHERE id=?", (self.png("red"), historical))
-            db.execute("DROP TABLE IF EXISTS gallery_entries")
+            db.execute("DELETE FROM gallery_verified_generations WHERE id=?", (historical,))
+            db.execute("DELETE FROM gallery_publications WHERE order_key=?", (order["key"],))
         with TestClient(create_app(self.database_url)) as restarted:
             item, = self.gallery(restarted)
+            self.assertEqual(item["id"], previous["id"])
             self.assertEqual(item["image_kind"], "unavailable")
             self.assertIsNone(item["image_url"])
             self.assertEqual(item["wishes"], "Компактнее")
@@ -161,8 +185,47 @@ class PublicGallery(unittest.TestCase):
         self.action(self.buyer, order, "checkout", contact=self.contact)
         with sqlite3.connect(self.database_path) as db:
             db.execute("UPDATE generations SET image=? WHERE id=?", (self.png("red"), version))
-            db.execute("INSERT INTO gallery_generations (id, publishable) VALUES (?, 1)", (version,))
+        self.verify_generation(version, "Компактная композиция")
         item, = self.gallery()
         self.assertEqual(item["image_kind"], "demo")
         self.assertTrue(item["image_url"])
         self.assertEqual(self.public.get(item["image_url"]).status_code, 200)
+
+    def test_gallery_opt_out_is_persisted_through_retries_and_checkout(self):
+        draft_id = str(uuid4())
+        order = self.order(publish_in_gallery=False, draft_id=draft_id)
+        retry = self.order(publish_in_gallery=True, draft_id=draft_id, take=False)
+        self.assertEqual(retry["key"], order["key"])
+        self.assertFalse(retry["publish_in_gallery"])
+        self.assertEqual(self.gallery(), [])
+        self.action(self.florist, order, "approve")
+        self.action(self.buyer, order, "checkout", contact=self.contact)
+        with TestClient(create_app(self.database_url)) as restarted:
+            self.assertEqual(self.gallery(restarted), [])
+
+    def test_review_hides_unverified_image_and_raw_wishes_even_without_postcard(self):
+        bouquet = {"items": [{"id": "rose-pink", "quantity": 1}]}
+        draft = self.generate(self.buyer, bouquet=bouquet, wishes="Компактнее", image=self.png("blue"))
+        with sqlite3.connect(self.database_path) as db:
+            db.execute("DELETE FROM gallery_verified_generations WHERE id=?", (draft,))
+            db.execute("UPDATE generations SET wishes=? WHERE id=?", ("Поздравление для Марии", draft))
+        order = self.order(bouquet=bouquet, image_id=draft)
+        item, = self.gallery()
+        self.assertIsNone(item["image_url"])
+        self.assertIsNone(item["wishes"])
+        self.assertTrue(item["wishes_hidden"])
+        self.assertEqual(self.public.get(f"/api/gallery/{item['id']}/image").status_code, 404)
+        self.action(self.florist, order, "refuse", message="Исправьте композицию")
+        self.assertEqual(self.gallery(), [])
+
+    def test_migration_does_not_publish_preexisting_orders_that_were_still_in_review(self):
+        order = self.order()
+        with sqlite3.connect(self.database_path) as db:
+            db.execute("DELETE FROM gallery_entries WHERE order_key=?", (order["key"],))
+            db.execute("DELETE FROM gallery_publications WHERE order_key=?", (order["key"],))
+        restarted = create_app(self.database_url)
+        with TestClient(restarted, cookies=self.florist.cookies) as florist, TestClient(restarted) as public:
+            self.assertEqual(self.gallery(public), [])
+            self.action(florist, order, "approve")
+            self.action(public, order, "checkout", contact=self.contact)
+            self.assertEqual(self.gallery(public), [])

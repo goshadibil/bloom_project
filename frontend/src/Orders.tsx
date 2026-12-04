@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { BouquetArt, DisplayImage } from './BouquetArt';
-import { Composition, optionalBouquetReference } from './Builder';
+import { DisplayImage } from './BouquetArt';
+import { Composition } from './Builder';
+import { ImageVersions, ImageWishes } from './ImageControls';
 import {
   api, ApiError, canEditOrderVersion, date, errorMessage, money, navigate, statuses,
-  type Contact, type Draft, type Generation, type Mode, type Order, type Session, type Snapshot, type Status,
+  type Contact, type Draft, type Generation, type Order, type Session, type Snapshot, type Status,
 } from './data';
 
 export function Auth({ session, onSession, claim }: { session: Session | null; onSession: (value: Session | null) => void; claim?: string }) {
@@ -90,8 +91,8 @@ const actionLabels: Record<string, string> = {
   checkout: 'Покупатель оформил заказ', claim: 'Заказ добавлен в личный кабинет',
 };
 
-export function OrderPage({ orderKey, session, onRebuild, mode = 'demo' }: {
-  orderKey: string; session: Session | null; onRebuild: (snapshot: Snapshot) => Promise<void>; mode?: Mode;
+export function OrderPage({ orderKey, session, onRebuild }: {
+  orderKey: string; session: Session | null; onRebuild: (snapshot: Snapshot) => Promise<void>;
 }) {
   const [order, setOrder] = useState<Order>();
   const [error, setError] = useState('');
@@ -100,13 +101,13 @@ export function OrderPage({ orderKey, session, onRebuild, mode = 'demo' }: {
   const [stockConflict, setStockConflict] = useState(false);
   const [imageLimitReached, setImageLimitReached] = useState(false);
   const operationLock = useRef(false);
-  const reference = useRef<HTMLDivElement>(null);
   const refreshVersion = useRef(0);
   const [form, setForm] = useState<'propose' | 'refuse' | 'resend' | 'request_new' | null>(null);
   const [message, setMessage] = useState('');
   const [wishes, setWishes] = useState('');
   const [newImages, setNewImages] = useState<Generation[]>([]);
   const [selectedImage, setSelectedImage] = useState('');
+  const [historySelection, setHistorySelection] = useState<{ orderVersion: string; image: string } | null>(null);
   const [contact, setContact] = useState<Contact>({ name: '', phone: '', address: '' });
   const isFlorist = session?.role === 'florist';
   const base = '/orders/' + orderKey;
@@ -168,7 +169,12 @@ export function OrderPage({ orderKey, session, onRebuild, mode = 'demo' }: {
   const editVersion = requestedVersionEdit && mayEditVersion;
   const activeForm = requestedVersionEdit && !mayEditVersion ? null : form;
   const selected = imageChoices.find(image => image.id === selectedImage);
-  const displayed = editVersion ? selected : order.status === 'proposed' ? pending : current;
+  const orderVersion = JSON.stringify([order.status, order.active_image, order.proposal_image]);
+  const defaultImage = order.status === 'proposed' ? pending : current;
+  const displayed = editVersion ? selected : historySelection?.orderVersion === orderVersion
+    ? order.images.find(image => image.id === historySelection.image)
+    : defaultImage;
+  const viewingProposal = displayed?.id === pending?.id;
   const limit = order.image_limit ?? newImages[0]?.image_limit;
   const attempts = Math.max(order.image_attempts ?? 0, newImages[0]?.image_attempts ?? 0);
   const limitReached = imageLimitReached || (limit !== undefined && attempts >= limit);
@@ -179,11 +185,8 @@ export function OrderPage({ orderKey, session, onRebuild, mode = 'demo' }: {
     setError('');
     try {
       const oldImage = [selected, current, ...imageChoices].find(image => image?.mode === 'real' && image.has_image);
-      const referenceImage = mode === 'real' ? await optionalBouquetReference(reference.current) : undefined;
-      const image = await api<Generation>('/generate', {
-        order_key: orderKey, wishes, reference_image: referenceImage, previous_image_id: oldImage?.id,
-      });
-      setNewImages(currentImages => [image, ...currentImages]);
+      const image = await api<Generation>('/generate', { order_key: orderKey, wishes, previous_image_id: oldImage?.id });
+      setNewImages(currentImages => [image, ...currentImages.filter(previous => previous.id !== image.id)]);
       setSelectedImage(image.id);
     } catch (reason) {
       if (reason instanceof ApiError && reason.code === 'image_bouquet_limit') setImageLimitReached(true);
@@ -213,16 +216,16 @@ export function OrderPage({ orderKey, session, onRebuild, mode = 'demo' }: {
     <div className="detail-grid order-detail">
       <section>
         <DisplayImage snapshot={order.snapshot} generation={displayed} orderKey={orderKey} />
-        {order.status === 'proposed' && !activeForm && <p className="helper">На экране вариант, предложенный флористом.</p>}
+        {!editVersion && <ImageVersions options={order.images} selected={displayed?.id} disabled={!!busy}
+          onSelect={image => setHistorySelection({ orderVersion, image })} />}
+        {order.status === 'proposed' && !activeForm && (viewingProposal
+          ? <p className="helper">На экране вариант, предложенный флористом.</p>
+          : <button type="button" className="text-button" disabled={!!busy} onClick={() => setHistorySelection(null)}>Показать вариант флориста</button>)}
         {newestMessage && <div className="panel florist-note"><h2>Ответ флориста</h2><p>{newestMessage.message}</p></div>}
         {editVersion && <div className="panel version-editor">
           <h2>{activeForm === 'propose' ? 'Предложить свой вариант' : 'Изменить изображение'}</h2>
-          {mode === 'real' && <div ref={reference} hidden><BouquetArt snapshot={order.snapshot} dressed /></div>}
-          <label>Изображение<select value={selectedImage} disabled={!!busy} onChange={event => setSelectedImage(event.target.value)}>
-            <option value="">Предпросмотр из конструктора</option>
-            {imageChoices.map((image, index) => <option key={image.id} value={image.id}>Вариант {imageChoices.length - index} · {date(image.created)}{image.id === order.active_image ? ' · получен от покупателя' : ''}</option>)}
-          </select></label>
-          <label>Пожелания к расположению цветов<textarea maxLength={800} rows={2} value={wishes} onChange={event => setWishes(event.target.value)} /></label>
+          <ImageVersions options={imageChoices} selected={selectedImage} onSelect={setSelectedImage} disabled={!!busy} />
+          <ImageWishes value={wishes} onChange={setWishes} disabled={!!busy} />
           {limitReached && <p className="helper">Лимит генераций для этой заявки исчерпан.</p>}
           <button type="button" className="button outline" disabled={!!busy || limitReached} onClick={makeImage}>
             {busy === 'generate' ? 'Создаём изображение…' : 'Создать другую визуализацию'}
@@ -256,7 +259,7 @@ export function OrderPage({ orderKey, session, onRebuild, mode = 'demo' }: {
           </>}
         </div>}
         {!isFlorist && !activeForm && ['proposed', 'changes'].includes(order.status) && <div className="action-list">
-          {order.status === 'proposed' && <button className="button primary wide" disabled={!!busy} onClick={() => action('accept')}>Принять вариант флориста</button>}
+          {order.status === 'proposed' && <button className="button primary wide" disabled={!!busy || !viewingProposal} onClick={() => action('accept')}>Принять вариант флориста</button>}
           {order.status === 'changes' && <button className="button outline wide" disabled={!!busy} onClick={() => openForm('resend')}>Изменить изображение и комментарий</button>}
           <button className="text-button" disabled={!!busy} onClick={() => openForm('request_new')}>Запросить другой вариант</button>
         </div>}

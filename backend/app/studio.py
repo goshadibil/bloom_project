@@ -8,7 +8,7 @@ BACKGROUND = (237, 241, 243)
 SIZE = (768, 1024)
 
 
-def image_data(content, *, postcard=None):
+def image_data(content, *, postcard=None, keep_background=False):
     """Нормализует фото и добавляет фирменную открытку локально."""
     try:
         with Image.open(BytesIO(content)) as source:
@@ -24,7 +24,7 @@ def image_data(content, *, postcard=None):
         raise ValueError("Empty image")
 
     if alpha.getextrema() == (255, 255):
-        cutout = None if os.getenv("AI_REMOVE_BACKGROUND", "true").lower() == "false" else remove_neutral_background(photo)
+        cutout = None if keep_background or os.getenv("AI_REMOVE_BACKGROUND", "true").lower() == "false" else remove_neutral_background(photo)
         if cutout:
             photo = cutout.crop(cutout.getchannel("A").getbbox())
         else:

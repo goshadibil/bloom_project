@@ -68,8 +68,11 @@ function App() {
     return () => window.removeEventListener('hashchange', change);
   }, []);
   useEffect(() => {
-    if (route === '/builder' || route === '/cart' || !catalog.flowers.length && (bouquetRoute || route.startsWith('/order/'))) void loadCatalog();
+    if (route === '/builder' || route === '/cart' || (!catalog.flowers.length && (bouquetRoute || route.startsWith('/order/')))) void loadCatalog();
   }, [route]);
+  useEffect(() => {
+    if (homeRoute) void loadCatalog();
+  }, [homeRoute]);
   useEffect(() => {
     const previous = previousRoute.current;
     previousRoute.current = route;
@@ -121,15 +124,15 @@ function App() {
     if (!catalog.flowers.length || !draft) screen = <main className="shell section-page"><h1>Конструктор букета</h1>{catalogError ? <><p className="error">{catalogError}</p><button className="button outline" onClick={loadCatalog}>Повторить</button></> : <p>Загружаем каталог…</p>}{route === '/visualization' && !draft && <a className="button primary" href="#/builder">В конструктор</a>}</main>;
     else if (route === '/builder') screen = <Builder key={draft.id} draft={draft} catalog={catalog} mode={mode} update={update} startNew={() => startNew()} reloadCatalog={reloadCatalog} />;
     else if (route === '/cart') screen = <CartPage key={draft.id} draft={draft} catalog={catalog} update={update} reloadCatalog={reloadCatalog} />;
-    else screen = <Visualize key={draft.id} draft={draft} catalog={catalog} update={update} mode={mode} />;
+    else screen = <Visualize key={draft.id} draft={draft} catalog={catalog} update={update} />;
   } else if (route === '/login' || route.startsWith('/login/')) {
     screen = <Auth key={route} session={session} onSession={setSession} claim={route.split('/')[2]} />;
   } else if (route === '/account' || route === '/florist') {
     screen = <OrdersList key={route} session={session} drafts={drafts.filter(item => item.bouquet.items.length > 0 || item.bouquet.packaging || item.bouquet.ribbon || item.bouquet.postcard)} openDraft={openDraft} florist={route === '/florist'} />;
   } else if (route.startsWith('/order/')) {
     const orderKey = route.split('/')[2];
-    screen = <OrderPage key={orderKey} session={session} orderKey={orderKey} onRebuild={rebuild} mode={mode} />;
-  } else screen = <Home />;
+    screen = <OrderPage key={orderKey} session={session} orderKey={orderKey} onRebuild={rebuild} />;
+  } else screen = <Home catalog={catalog} />;
 
   return <>
     <header className={'site-header' + (homeRoute ? ' home-header' : '')}><div className="header-inner">
