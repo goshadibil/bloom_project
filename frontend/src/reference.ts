@@ -9,6 +9,8 @@ function asDataUrl(blob: Blob): Promise<string> {
 
 export async function bouquetReference(svg: SVGSVGElement): Promise<string> {
   const clean = svg.cloneNode(true) as SVGSVGElement;
+  // Открытку рисует сам Bloom. В модель уходит только исправленная композиция растений.
+  clean.querySelector('[data-bouquet-postcard]')?.remove();
   const namespace = 'http://www.w3.org/2000/svg';
   const defs = document.createElementNS(namespace, 'defs');
   clean.prepend(defs);

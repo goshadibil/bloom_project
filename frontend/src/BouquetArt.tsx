@@ -1,27 +1,16 @@
 import { useId, useState, useEffect } from 'react';
 import { api, type Generation, type Snapshot, type Variant } from './data';
 
-const atlasRows = [
-  [
-    'rose-pink', 'rose-white', 'rose-red', 'peony-pink',
-    'peony-white', 'tulip-pink', 'tulip-yellow', 'chrysanthemum-white',
-    'chrysanthemum-yellow', 'daisy-white', 'hydrangea-blue', 'hydrangea-pink',
-  ],
-  [
-    'gerbera-pink', 'gerbera-yellow', 'lily-white', 'lily-pink',
-    'lisianthus-white', 'lisianthus-purple', 'alstroemeria-pink', 'alstroemeria-yellow',
-    'gypsophila-white', 'eucalyptus-green',
-  ],
-];
-const photoTiles = new Map(atlasRows.flatMap((entries, atlas) => entries.map((id, index) => [
-  id, { href: `/media/flowers-${atlas ? 'b' : 'a'}.webp`, x: index % 4 * 362, y: Math.floor(index / 4) * 362 },
-] as const)));
+import { layoutPlants, photoTiles, TILE_SIZE } from './bouquetLayout';
 
-// Each WebP is reused across tiles and the vase. SVG viewports crop without loading any other image.
-function StemPhoto({ tile, full }: { tile: NonNullable<ReturnType<typeof photoTiles.get>>; full?: boolean }) {
-  const image = <image href={tile.href} width="1448" height="1086" />;
-  return full ? <svg viewBox={`${tile.x} ${tile.y} 362 362`} overflow="hidden">{image}</svg> :
-    <svg x="-39" y="-25" width="78" height="51" viewBox={`${tile.x} ${tile.y} 362 237`} overflow="hidden">{image}</svg>;
+type PhotoTile = NonNullable<ReturnType<typeof photoTiles.get>>;
+
+// Клетка содержит бутон, листья и стебель. Её начало смещается к срезу.
+function StemPhoto({ tile, x, y, size }: { tile: PhotoTile; x: number; y: number; size: number }) {
+  return <svg x={x} y={y} width={size} height={size}
+    viewBox={`${tile.x} ${tile.y} ${TILE_SIZE} ${TILE_SIZE}`} overflow="hidden">
+    <image href={tile.href} width={TILE_SIZE * 4} height={TILE_SIZE * 3} />
+  </svg>;
 }
 
 function petals(count: number, xRadius: number, yRadius: number, orbit: number, paint: string, offset = 0) {
@@ -80,37 +69,46 @@ function FlowerHead({ kind, color, id }: { kind: string; color: string; id: stri
   </>;
 }
 
-export function StemArt({ variant }: { variant: Variant }) {
-  const id = useId();
-  const tile = photoTiles.get(variant.id);
-  if (tile) return <svg viewBox="0 0 110 110" role="img" aria-label={[variant.name, variant.color].filter(Boolean).join(', ')}>
-    <svg x="8" y="8" width="94" height="94"><StemPhoto tile={tile} full /></svg>
-  </svg>;
-  return <svg viewBox="0 0 100 118" role="img" aria-label={variant.name}>
+function StemDrawing({ variant, id }: { variant: Variant; id: string }) {
+  return <>
     <path d="M49 103Q45 80 51 35" stroke="#608069" strokeWidth="2.3" fill="none" />
     <path d="M48 85Q25 84 25 65Q43 69 48 85ZM48 74Q56 56 74 61Q65 75 48 74Z" fill="#73907b" />
     <g transform="translate(50 42)"><FlowerHead id={id} kind={variant.kind} color={variant.hex} /></g>
-  </svg>;
+  </>;
 }
 
-const seedFor = (text: string) => Array.from(text).reduce((hash, letter) => (Math.imul(hash, 33) + letter.charCodeAt(0)) >>> 0, 5381);
-const fraction = (seed: number) => (Math.sin(seed * 19.537) * 53617.119) % 1;
-const unit = (seed: number) => Math.abs(fraction(seed));
+export function StemArt({ variant }: { variant: Variant }) {
+  const id = useId();
+  const tile = photoTiles.get(variant.id);
+  const label = [variant.name, variant.color].filter(Boolean).join(', ');
+  return tile
+    ? <svg viewBox="0 0 110 110" role="img" aria-label={label}><StemPhoto tile={tile} x={8} y={8} size={94} /></svg>
+    : <svg viewBox="0 0 100 118" role="img" aria-label={label}><StemDrawing variant={variant} id={id} /></svg>;
+}
+
+export function PostcardMotif({ design }: { design?: string }) {
+  if (design === 'line') return <path fill="none" stroke="#385b63" strokeWidth="2" strokeLinecap="round"
+    d="M98 82.6A31.5 26.5 0 0 1 151.4 64.4M106 86.7A27.5 22.5 0 0 1 152.6 71.3M114 90.9A23.5 18.5 0 0 1 153.8 78.2" />;
+  if (design === 'floral') return <g fill="none" stroke="#385b63" strokeWidth="2" strokeLinecap="round">
+    <path d="m115 106 28-31" />
+    <ellipse cx="125" cy="87.5" rx="7" ry="4.5" />
+    <ellipse cx="140" cy="92" rx="8" ry="5" />
+    {[[139, 65], [147, 69], [135, 73], [144, 77]].map(([x, y]) => <circle key={x} cx={x} cy={y} r={4} />)}
+  </g>;
+  return null;
+}
+
+function BouquetPostcard({ card }: { card: NonNullable<Snapshot['postcard']> }) {
+  return <g data-bouquet-postcard="" transform="translate(244 281) rotate(-8) scale(.44)" aria-hidden="true">
+    <rect x="2" y="2" width="175" height="117" rx="13" fill={card.hex} stroke="#bbc9ce" strokeWidth="2" />
+    <image href="/media/bloom-mark.svg" x="13" y="16" width="43" height="40" />
+    <PostcardMotif design={card.design} />
+  </g>;
+}
 
 export function BouquetArt({ snapshot, dressed = false, variation = '', home = false }: { snapshot: Snapshot; dressed?: boolean; variation?: string; home?: boolean }) {
   const drawingId = useId();
-  const stems = [...snapshot.items].sort((a, b) => a.id.localeCompare(b.id)).flatMap(variant =>
-    Array.from({ length: variant.quantity }, (_, index) => ({ variant, key: variant.id + '-' + index })),
-  );
-  const version = seedFor(variation);
-  const geometry = stems.map(({ variant, key }) => {
-    const seed = seedFor(key) + version;
-    const slot = unit(seed) * 2 - 1;
-    const x = 180 + slot * 112;
-    const y = 73 + Math.abs(slot) * 46 + unit(seed + 1) * 68;
-    const scale = Math.max(.54, 1.12 - stems.length * .014) + unit(seed + 2) * .17;
-    return { variant, key, x, y, scale, rotation: slot * 26 + (unit(seed + 4) - .5) * 17 };
-  }).sort((a, b) => a.y - b.y);
+  const plants = layoutPlants(snapshot.items, variation);
   const wrap = dressed ? snapshot.packaging : null;
   const ribbon = dressed ? snapshot.ribbon : null;
   const wrapColor = wrap?.hex ?? '#e9d4bc';
@@ -128,13 +126,17 @@ export function BouquetArt({ snapshot, dressed = false, variation = '', home = f
     <ellipse cx="183" cy="322" rx={dressed ? 95 : 81} ry="12" fill="#426478" opacity=".11" />
     {wrap && <path d="M167 288L67 143Q102 149 122 131L161 169L221 119L288 157L199 287Z" fill={wrapColor} opacity={wrap.kind === 'clear' ? '.38' : '.9'} />}
     {!dressed && <ellipse cx="180" cy="230" rx="47" ry="9" fill="#597d73" opacity=".35" />}
-    {geometry.map(({ key, x, y, rotation, scale, variant }) => <path key={key} d={`M${180 + rotation * .35} ${dressed ? 303 : 317} Q${174 + (x - 180) * .4} 219 ${x} ${y + 6}`} fill="none" stroke={variant.kind === 'eucalyptus' ? '#6d886c' : '#6a896d'} strokeWidth={2 * scale + .45} />)}
-    {geometry.filter((_, index) => index % 2 === 0).map(({ key, x, y, rotation }, index) => {
-      const px = 180 + (x - 180) * .55;
-      const py = Math.min(215, y + 67);
-      const side = index % 2 ? -1 : 1;
-      return <path key={key} d={`M${px} ${py + 15}q${side * -4} -21 ${side * 26} -33q${side * -1} 20 ${side * -26} 33Z`} fill={rotation > 0 ? '#79927b' : '#567963'} opacity=".9" />;
-    })}
+    <g>
+      {plants.map(({ key, x, y, scale, rotation, variant }) => {
+        const tile = photoTiles.get(variant.id);
+        return <g key={key} className="bouquet-stem" data-stem-id={key}
+          transform={`translate(${x} ${y}) rotate(${rotation}) scale(${scale})`}>
+          {tile
+            ? <StemPhoto tile={tile} x={-tile.bounds[3]} y={-tile.bounds[4]} size={TILE_SIZE} />
+            : <g transform="translate(-49 -103)"><StemDrawing variant={variant} id={drawingId + key} /></g>}
+        </g>;
+      })}
+    </g>
     {wrap && <g opacity={wrap.kind === 'clear' ? '.56' : wrap.kind === 'translucent' ? '.77' : '1'}>
       <path d="M172 294L72 164L149 191L184 227L279 157L201 298Z" fill={`url(#${drawingId}wrap)`} />
       <path d="M172 294L149 191L185 227L201 298Z" fill={wrapColor} opacity=".68" />
@@ -153,16 +155,7 @@ export function BouquetArt({ snapshot, dressed = false, variation = '', home = f
       <path d="M145 249Q143 262 134 286Q129 305 151 311M153 250Q151 274 144 288" fill="none" stroke="#f4fbef" strokeWidth="2" strokeOpacity=".43" />
       <ellipse cx="180" cy="230" rx="47" ry="9" fill="none" stroke="#72938a" strokeOpacity=".62" strokeWidth="2" />
     </g>}
-    {geometry.map(({ key, x, y, scale, rotation, variant }) => {
-      const tile = photoTiles.get(variant.id);
-      return <g key={key} className="bouquet-stem" transform={`translate(${x} ${y}) rotate(${rotation}) scale(${scale})`}>
-        {tile ? <StemPhoto tile={tile} /> : <FlowerHead id={drawingId + key} kind={variant.kind} color={variant.hex} />}
-      </g>;
-    })}
-    {dressed && snapshot.postcard && <g transform="translate(244 269) rotate(-8)">
-      <rect width="64" height="43" rx="3" fill={snapshot.postcard.hex} stroke="#fff7ef" strokeWidth="1" />
-      <path d="M6 6h52v31H6zM25 25q9-15 17-11q-3 10-17 11Z" fill="none" stroke="#6c5552" strokeWidth=".8" />
-    </g>}
+    {dressed && snapshot.postcard && <BouquetPostcard card={snapshot.postcard} />}
   </svg>;
 }
 

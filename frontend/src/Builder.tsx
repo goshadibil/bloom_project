@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
-import { BouquetArt, DisplayImage, StemArt } from './BouquetArt';
+import { BouquetArt, DisplayImage, PostcardMotif, StemArt } from './BouquetArt';
 import { Icon } from './Icon';
 import { bouquetReference } from './reference';
 import {
@@ -25,26 +25,21 @@ function ProductPicture({ item, category }: { item: Variant; category: CatalogCa
   </div>;
 }
 
-function CardIllustration({ design }: { design?: string }) {
-  if (design !== 'floral' && design !== 'line') return null;
-  return <svg className="card-mark" width="38" height="38" viewBox="0 0 42 42" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    {design === 'floral' ? <>
-      <path d="M21 19C8 14 11 4 17 10c2 2 3 5 4 9 2-9 5-12 8-11 5 2 0 10-8 11 13-1 16 6 11 9-4 2-8-4-11-9 4 9 1 16-3 15-5-1-2-9 3-15-9 8-15 5-14 1 1-4 7-4 14-1Z" />
-      <circle cx="21" cy="19" r="2" fill="currentColor" />
-    </> : <>
-      <path d="M10 35c10-8 15-17 19-28m-8 17C13 23 11 18 12 14c7 1 10 5 9 10Zm3-6c8 2 12-1 13-6-6-2-11 1-13 6Zm4-8c-5-2-6-5-4-8 4 1 6 5 4 8ZM16 30c6 4 11 3 13-2-5-3-10-2-13 2Z" />
-    </>}
-  </svg>;
-}
-
 export function CardPreview({ card }: { card: NonNullable<Snapshot['postcard']> }) {
-  return <div className="card-preview" style={{ backgroundColor: card.hex }} data-design={card.design ?? 'plain'} aria-label="Предпросмотр открытки">
-    <CardIllustration design={card.design} />
-    <div>
+  return <div className="card-preview" style={{ backgroundColor: card.hex }} data-design={card.design ?? 'plain'}
+    role="group" aria-label="Предпросмотр открытки">
+    <div className="card-preview-brand">
+      <img src="/media/bloom-mark.svg" width="38" height="38" alt="Bloom" /><span aria-hidden="true">bloom.</span>
+    </div>
+    <div className="card-preview-message">
       {card.recipient && <strong>{card.recipient}</strong>}
       {card.text && <p>{card.text}</p>}
       {card.sender && <small>{card.sender}</small>}
     </div>
+    {(card.design === 'floral' || card.design === 'line') &&
+      <svg className="card-mark" viewBox="93 52 74 61" preserveAspectRatio="xMaxYMax meet" aria-hidden="true">
+        <PostcardMotif design={card.design} />
+      </svg>}
   </div>;
 }
 

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BouquetArt } from './BouquetArt';
 import { Builder, CartPage, Visualize } from './Builder';
+import { Home, HomeSectionLink, homeScrollBehavior, homeSectionForRoute, scrollToHomeSection } from './Home';
 import { Auth, OrderPage, OrdersList } from './Orders';
 import { Icon } from './Icon';
-import { api, emptyBouquet, errorMessage, money, navigate, newDraft, preview, rebuildBouquet, restoreDraft, type Bouquet, type Catalog, type Draft, type Mode, type Session, type Snapshot } from './data';
+import { api, errorMessage, navigate, newDraft, rebuildBouquet, restoreDraft, type Bouquet, type Catalog, type Draft, type Mode, type Session, type Snapshot } from './data';
 import './style.css';
 
 const storageKey = 'bloom.drafts.v1';
@@ -20,52 +20,11 @@ function savedDrafts(): Draft[] {
   } catch { return []; }
 }
 
-const examples: { title: string; caption: string; bouquet: Bouquet }[] = [
-  { title: 'Пудровое утро', caption: 'Розы · эустомы · эвкалипт', bouquet: { ...emptyBouquet(), items: [{ id: 'rose-pink', quantity: 3 }, { id: 'lisianthus-white', quantity: 3 }, { id: 'eucalyptus-green', quantity: 2 }], packaging: 'matte-cream', ribbon: 'satin-pink' } },
-  { title: 'Солнечный свет', caption: 'Тюльпаны · ромашки', bouquet: { ...emptyBouquet(), items: [{ id: 'tulip-yellow', quantity: 5 }, { id: 'daisy-white', quantity: 4 }], packaging: 'kraft-brown', ribbon: 'jute-brown', style: 'knot' } },
-  { title: 'Тихий сад', caption: 'Пионы · гортензии · гипсофила', bouquet: { ...emptyBouquet(), items: [{ id: 'peony-pink', quantity: 2 }, { id: 'hydrangea-blue', quantity: 2 }, { id: 'gypsophila-white', quantity: 2 }], packaging: 'paper-green', ribbon: 'satin-white' } },
-];
-
 function Brand() {
   return <a className="brand" href="#/" aria-label="Bloom Studio, главная">
     <img className="brand-mark" src="/media/bloom-mark.svg" alt="" />
     <span>bloom.</span>
   </a>;
-}
-
-function Home({ catalog, startExample }: { catalog: Catalog; startExample: (bouquet: Bouquet) => void }) {
-  return <main className="home">
-    <section className="home-hero">
-      <div className="hero-copy">
-        <p className="eyebrow"><span /> Цветочная студия</p>
-        <h1>Создай букет, который расскажет о твоих <em>чувствах</em></h1>
-        <p className="hero-description">Выберите каждый цветок, добавьте открытку и посмотрите, как букет будет выглядеть. Флорист поможет довести композицию до заказа.</p>
-        <div className="hero-actions"><a className="button primary" href="#/builder">Создать букет</a><a className="text-button" href="#/examples">Посмотреть примеры</a></div>
-      </div>
-      <div className="hero-media"><img src="/media/hero-bouquet.jpg" alt="Розовые и белые розы, голубые гортензии и эвкалипт на светлом фоне" width="1040" height="1320" /></div>
-    </section>
-    <section className="process shell" id="how">
-      <div className="section-heading"><div><p className="eyebrow">Как это работает</p><h2>От идеи до букета</h2></div></div>
-      <div className="process-grid">
-        <article><Icon name="vase" /><h3>Соберите композицию</h3><p>Выберите стебли, упаковку и ленту. Букет появится в предпросмотре, а стоимость обновится сразу.</p></article>
-        <article><Icon name="sparkles" /><h3>Позовите ИИ-флориста</h3><p>Опишите повод, любимые оттенки или бюджет. ИИ подберёт варианты из нашего ассортимента.</p></article>
-        <article><Icon name="envelope" /><h3>Согласуйте с флористом</h3><p>Отправьте состав и визуализацию. После ответа флориста оформите заказ на странице заявки.</p></article>
-      </div>
-    </section>
-    {!!catalog.flowers.length && <section className="examples shell" id="examples">
-      <div className="section-heading"><div><p className="eyebrow">Идеи для конструктора</p><h2>Начните с композиции</h2></div></div>
-      <div className="example-grid">{examples.map(example => {
-        const bouquet = rebuildBouquet(preview(example.bouquet, catalog), catalog);
-        const snapshot = preview(bouquet, catalog);
-        if (!snapshot.count) return null;
-        return <article className="example-card" key={example.title}>
-          <div className="example-art"><BouquetArt snapshot={snapshot} dressed home /></div>
-          <div className="example-info"><div><h3>{example.title}</h3><p>{example.caption}</p></div><strong>{money(snapshot.total)}</strong></div>
-          <button className="button outline wide" onClick={() => startExample(bouquet)}>Открыть в конструкторе</button>
-        </article>;
-      })}</div>
-    </section>}
-  </main>;
 }
 
 function App() {
@@ -81,8 +40,11 @@ function App() {
     catch { return ''; }
   });
   const catalogSequence = useRef(0);
+  const previousRoute = useRef<string | null>(null);
   const draft = drafts.find(item => item.id === active);
   const bouquetRoute = ['/builder', '/cart', '/visualization'].includes(route);
+  const homeSection = homeSectionForRoute(route);
+  const homeRoute = route === '/' || !!homeSection;
   const loadCatalog = async () => {
     const request = ++catalogSequence.current;
     try {
@@ -101,18 +63,24 @@ function App() {
   const reloadCatalog = async () => { await loadCatalog(); };
   useEffect(() => {
     api<Session | null>('/me').then(setSession).catch(() => undefined);
-    const change = () => {
-      const next = location.hash.slice(1) || '/';
-      setRoute(next);
-      if (next !== '/examples') window.scrollTo({ top: 0 });
-    };
+    const change = () => setRoute(location.hash.slice(1) || '/');
     window.addEventListener('hashchange', change);
     return () => window.removeEventListener('hashchange', change);
   }, []);
   useEffect(() => {
-    if (['/', '/examples', '/builder', '/cart'].includes(route) || !catalog.flowers.length) void loadCatalog();
+    if (route === '/builder' || route === '/cart' || !catalog.flowers.length && (bouquetRoute || route.startsWith('/order/'))) void loadCatalog();
   }, [route]);
-  useEffect(() => { if (route === '/examples') document.getElementById('examples')?.scrollIntoView(); }, [route, catalog.flowers.length]);
+  useEffect(() => {
+    const previous = previousRoute.current;
+    previousRoute.current = route;
+    const previousSection = previous && homeSectionForRoute(previous);
+    if (homeSection) {
+      if (previous && previous !== '/' && !previousSection) window.scrollTo({ top: 0, behavior: 'instant' });
+      scrollToHomeSection(homeSection);
+    } else if (previous !== route) {
+      window.scrollTo({ top: 0, behavior: route === '/' && previousSection ? homeScrollBehavior() : 'instant' });
+    }
+  }, [route, homeSection]);
   useEffect(() => {
     try {
       localStorage.setItem(storageKey, JSON.stringify(drafts));
@@ -161,13 +129,15 @@ function App() {
   } else if (route.startsWith('/order/')) {
     const orderKey = route.split('/')[2];
     screen = <OrderPage key={orderKey} session={session} orderKey={orderKey} onRebuild={rebuild} mode={mode} />;
-  } else screen = <Home catalog={catalog} startExample={startNew} />;
+  } else screen = <Home />;
 
   return <>
-    <header className="site-header"><div className="header-inner">
+    <header className={'site-header' + (homeRoute ? ' home-header' : '')}><div className="header-inner">
       <Brand />
       <nav aria-label="Главное меню">
         <a className={route === '/builder' ? 'current' : ''} href="#/builder">Конструктор</a>
+        <HomeSectionLink section="examples" current={homeSection === 'examples'}>Работы</HomeSectionLink>
+        <HomeSectionLink section="about" current={homeSection === 'about'}>О нас</HomeSectionLink>
         <a className={route === '/account' ? 'current' : ''} href="#/account">Мои букеты</a>
         {session?.role === 'florist' && <a className={route === '/florist' ? 'current' : ''} href="#/florist">Кабинет флориста</a>}
       </nav>

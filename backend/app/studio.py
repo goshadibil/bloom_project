@@ -8,7 +8,8 @@ BACKGROUND = (237, 241, 243)
 SIZE = (768, 1024)
 
 
-def image_data(content):
+def image_data(content, *, postcard=None):
+    """Нормализует фото и добавляет фирменную открытку локально."""
     try:
         with Image.open(BytesIO(content)) as source:
             if source.width * source.height > 8_000_000:
@@ -27,21 +28,48 @@ def image_data(content):
         if cutout:
             photo = cutout.crop(cutout.getchannel("A").getbbox())
         else:
-            return encode(photo, opaque=True)
+            return encode(photo, opaque=True, postcard=postcard)
     else:
         photo = photo.crop(bounds)
-    return encode(photo)
+    return encode(photo, postcard=postcard)
 
 
-def encode(photo, *, opaque=False):
+def encode(photo, *, opaque=False, postcard=None):
     # Keep an intact photograph whenever the cutout is doubtful.
     margins = SIZE if opaque else (round(SIZE[0] * .8), round(SIZE[1] * .8))
     photo.thumbnail(margins, Image.Resampling.LANCZOS)
     canvas = Image.new("RGBA", SIZE, (*BACKGROUND, 255) if opaque else (0, 0, 0, 0))
     canvas.alpha_composite(photo, ((SIZE[0] - photo.width) // 2, (SIZE[1] - photo.height) // 2))
+    if postcard:
+        draw_postcard(canvas, postcard)
     buffer = BytesIO()
     canvas.save(buffer, "PNG", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def draw_postcard(canvas, postcard):
+    """Рисует только лицевую сторону, без личного текста из заказа."""
+    card = Image.new("RGBA", (180, 122))
+    draw = ImageDraw.Draw(card)
+    draw.rounded_rectangle((2, 2, 177, 119), radius=13, fill=postcard["hex"], outline="#bbc9ce", width=2)
+    turquoise, orange = "#39BCD2", "#E98248"
+    draw.ellipse((27, 16, 40, 40), fill=turquoise)
+    draw.ellipse((13, 30, 37, 43), fill=turquoise)
+    draw.ellipse((27, 32, 40, 56), fill=turquoise)
+    draw.ellipse((32, 30, 56, 43), fill=orange)
+    draw.ellipse((29, 32, 38, 41), fill="white")
+    ink = "#385b63"
+    if postcard.get("design") == "line":
+        for inset in (0, 8, 16):
+            draw.arc((98 + inset, 57 + inset, 161, 110), 182, 314, fill=ink, width=2)
+    if postcard.get("design") == "floral":
+        draw.line(((115, 106), (143, 75)), fill=ink, width=2)
+        draw.ellipse((118, 83, 132, 92), outline=ink, width=2)
+        draw.ellipse((132, 87, 148, 97), outline=ink, width=2)
+        for x, y in ((139, 65), (147, 69), (135, 73), (144, 77)):
+            draw.ellipse((x - 4, y - 4, x + 4, y + 4), outline=ink, width=2)
+    card = card.rotate(8, resample=Image.Resampling.BICUBIC, expand=True)
+    canvas.alpha_composite(card, (SIZE[0] - card.width - 25, SIZE[1] - card.height - 44))
 
 
 def remove_neutral_background(photo):

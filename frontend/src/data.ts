@@ -55,7 +55,7 @@ export const postcardColors: Variant[] = [
   ['turquoise', 'Бирюзовый', '#39BCD2'],
   ['orange', 'Рыжий', '#E98248'],
 ].map(([id, name, hex]) => ({ id, kind: 'postcard', name, color: name, hex, price: 0, available: true }));
-export const postcardDesigns = [{ id: 'plain', name: 'Без рисунка' }, { id: 'floral', name: 'Цветок' }, { id: 'line', name: 'Веточка' }];
+export const postcardDesigns = [{ id: 'plain', name: 'Без рисунка' }, { id: 'floral', name: 'Цветок' }, { id: 'line', name: 'Линии' }];
 export const emptyCard = (): Card => ({ id: 'universal', text: '', color: 'white', design: 'plain' });
 export const emptyBouquet = (): Bouquet => ({ items: [], packaging: null, ribbon: null, style: 'bow', postcard: null });
 export const newDraft = (): Draft => ({

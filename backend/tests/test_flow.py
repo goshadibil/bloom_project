@@ -279,6 +279,8 @@ class BloomFlow(unittest.TestCase):
             self.assertEqual(json["input"]["aspect_ratio"], "3:4")
             self.assertEqual(json["input"]["image_resolution"], "1K")
             self.assertNotIn("С днём рождения!", json["input"]["prompt"])
+            self.assertIn("its own continuous stem", json["input"]["prompt"])
+            self.assertIn("Do not draw any card", json["input"]["prompt"])
             self.assertTrue(json["async"])
             return httpx.Response(200, json={"status": "pending", "id": "aig_unit_test"}, request=httpx.Request("POST", url))
 
@@ -298,6 +300,9 @@ class BloomFlow(unittest.TestCase):
                     self.assertEqual(normalized.size, (768, 1024))
                     self.assertEqual(normalized.getpixel((0, 0))[3], 0)
                     self.assertEqual(normalized.getpixel((384, 512)), (195, 79, 93, 255))
+                    pixels = {color for _, color in normalized.crop((560, 800, 745, 985)).getcolors(40_000)}
+                    self.assertIn((57, 188, 210, 255), pixels)
+                    self.assertIn((233, 130, 72, 255), pixels)
             with TestClient(create_app(self.database_url)) as restarted:
                 exhausted = restarted.post("/api/generate", json={"bouquet": self.bouquet})
                 self.assertEqual(exhausted.status_code, 429)

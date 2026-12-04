@@ -1,5 +1,10 @@
+from zoneinfo import ZoneInfo
+
 from sqlalchemy import CheckConstraint, ForeignKey, JSON, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+IMAGE_QUOTA_TIMEZONE = ZoneInfo("Europe/Moscow")
 
 
 class Base(DeclarativeBase):
@@ -87,3 +92,17 @@ class DraftSubmission(Base):
     id: Mapped[str] = mapped_column(primary_key=True)
     owner: Mapped[str]
     order_key: Mapped[str | None] = mapped_column(ForeignKey("orders.key"), unique=True)
+
+
+class GalleryGeneration(Base):
+    __tablename__ = "gallery_generations"
+    id: Mapped[str] = mapped_column(ForeignKey("generations.id"), primary_key=True)
+    publishable: Mapped[bool]
+
+
+class GalleryEntry(Base):
+    __tablename__ = "gallery_entries"
+    id: Mapped[str] = mapped_column(primary_key=True)
+    order_key: Mapped[str] = mapped_column(ForeignKey("orders.key"), unique=True)
+    generation_id: Mapped[str | None] = mapped_column(ForeignKey("generations.id"))
+    completed: Mapped[str] = mapped_column(index=True)

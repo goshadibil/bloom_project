@@ -23,7 +23,11 @@ STUDIO_STYLE = (
     "from a slightly elevated camera, soft diffused studio lighting, neutral color balance, "
     "realistic textures, and uniform matte cool light gray background. Center the complete bouquet "
     "with 10–15% margin on all sides. Isolated bouquet, no people, hands, props, furniture, labels, "
-    "text or watermark. Keep the studio style fixed across all requests."
+    "text or watermark. Keep the studio style fixed across all requests. "
+    "Every flower head must be naturally and visibly connected to its own continuous stem. "
+    "All stems must form a coherent physically realistic bouquet. No detached flowers, floating petals, "
+    "broken stems, disconnected flower heads or impossible botanical geometry. "
+    "Do not draw any card, handwriting, symbols or readable text, even if a reference contains them."
 )
 
 
@@ -245,12 +249,6 @@ def generate(snapshot, wishes, *, reference_image=None, previous_image=None):
     ribbon = snapshot["ribbon"]
     wrap = f"{packaging['name']}, цвет {packaging['color']}" if packaging else "без упаковки"
     tie = f"{ribbon['name']}, цвет {ribbon['color']}, ширина {ribbon['width']} мм, " + ("бант" if snapshot["style"] == "bow" else "узел") if ribbon else "без ленты"
-    postcard = snapshot["postcard"]
-    card = "Открытки нет."
-    if postcard:
-        designs = {"floral": "с однотонным цветочным рисунком", "line": "с однотонным линейным узором"}
-        design = designs.get(postcard.get("design"), "без рисунка")
-        card = f"Добавь рядом открытку цвета {postcard['hex']} {design} и без надписи."
     primary_reference = previous_image or reference_image
     images = []
     instructions = ""
@@ -263,7 +261,7 @@ def generate(snapshot, wishes, *, reference_image=None, previous_image=None):
         instructions += "Last reference is for angle, framing, light and backdrop only. Never copy its plants or materials. "
     prompt = (
         f"{STUDIO_STYLE} {instructions} Orient the bouquet for a florist to physically assemble. "
-        f"Точный состав: {items}. Оформление: {wrap}; {tie}. {card} "
+        f"Точный состав: {items}. Оформление: {wrap}; {tie}. "
         f"Пожелания к расположению: {wishes or 'нет'}. Применяй их только к размещению стеблей. "
         "Точный состав, оттенки и единый студийный стиль обязательны."
     )
@@ -291,7 +289,7 @@ def generate(snapshot, wishes, *, reference_image=None, previous_image=None):
             content = base64.b64decode(entry["b64_json"], validate=True)
         else:
             content = download_image(entry["url"])
-        return image_data(content)
+        return image_data(content, postcard=snapshot["postcard"])
     except (KeyError, ValueError, TypeError, OSError, httpx.HTTPError):
         raise HTTPException(502, "Изображение Polza.ai не удалось сохранить. Доступен предпросмотр конструктора.") from None
 

@@ -6,7 +6,6 @@ from threading import Lock
 from time import time
 from typing import Annotated, Literal
 from uuid import UUID
-from zoneinfo import ZoneInfo
 import base64
 import binascii
 import hmac
@@ -25,16 +24,15 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as Database
 
-from . import ai
+from . import ai, gallery
 from .catalog import Bouquet, CATALOG, Input, StockConflict, quote, snapshot_composition
-from .db import Base, CatalogEntry, DailyQuota, DraftSubmission, FlowerStock, Generation, ImageUsage, Order, Session, User
+from .db import IMAGE_QUOTA_TIMEZONE, Base, CatalogEntry, DailyQuota, DraftSubmission, FlowerStock, GalleryGeneration, Generation, ImageUsage, Order, Session, User
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
 LIFETIME = 60 * 60 * 24 * 14
 INITIAL_FLOWER_STOCK = 24
 IMAGE_LEASE_SECONDS = 300
-IMAGE_QUOTA_TIMEZONE = ZoneInfo("Europe/Moscow")
 KEY = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 Password = Annotated[str, Field(min_length=8, max_length=100)]
 Message = Annotated[str, Field(max_length=800)]
@@ -315,6 +313,7 @@ def create_app(database_url=None):
         elif not hmac.compare_digest(florist.password, password_hash(florist_password, florist.password.split("$")[0])):
             florist.password = password_hash(florist_password)
             session.execute(delete(Session).where(Session.user_id == florist.id))
+        gallery.backfill_entries(session)
         session.commit()
 
     def live_catalog(session):
@@ -356,6 +355,20 @@ def create_app(database_url=None):
         visitor(request, response)
         with db() as session:
             return {"catalog": live_catalog(session), "mode": ai.mode(), "max_stems": 51}
+
+    @app.get("/api/gallery")
+    def public_gallery():
+        with db() as session:
+            return gallery.gallery_cards(session)
+
+    @app.get("/api/gallery/{entry_id}/image", response_class=Response)
+    def public_gallery_image(entry_id: str):
+        if KEY.fullmatch(entry_id):
+            with db() as session:
+                photo = gallery.gallery_photo(session, entry_id)
+            if photo:
+                return Response(photo, media_type="image/png")
+        raise HTTPException(404, "Фото букета недоступно.")
 
     @app.get("/api/health", include_in_schema=False)
     def health():
@@ -463,12 +476,15 @@ def create_app(database_url=None):
                 raise HTTPException(422, "Добавьте цветы перед генерацией.")
 
             previous_image = None
+            publishable_image = not payload.wishes or bool(gallery.public_wishes(payload.wishes))
             if payload.previous_image_id:
                 previous = get_image(session, payload.previous_image_id, owner=owner, order=order, required=False)
                 if previous and (not order or previous.id in order.images or previous.owner == owner):
                     if snapshot_composition(previous.snapshot) != snapshot_composition(snapshot):
                         raise HTTPException(422, "Предыдущая визуализация относится к другому составу.")
                     previous_image = previous.image
+                    if previous_image:
+                        publishable_image = publishable_image and gallery.previous_image_publishable(session, previous)
             ai.validate_provider("image")
             attempts, lease, charges = reserve_image(session, bouquet, role, current_mode, owner, user)
 
@@ -486,6 +502,9 @@ def create_app(database_url=None):
                 snapshot=snapshot, mode=current_mode, image=image, wishes=payload.wishes, created=now(),
             )
             session.add(item)
+            if current_mode == "real" and image:
+                session.flush()
+                session.add(GalleryGeneration(id=item.id, publishable=publishable_image))
             finish_image(session, bouquet, role, lease, charges)
             session.commit()
             return {**generation_data(item), "image_attempts": attempts, "image_limit": image_limit()}
@@ -630,6 +649,7 @@ def create_app(database_url=None):
                     if stock.rowcount != 1:
                         current_stock = session.scalar(select(FlowerStock.quantity).where(FlowerStock.id == variant_id))
                         raise StockConflict(item, current_stock or 0)
+                gallery.add_entry(session, order.key, order.active_image, changes["history"][-1]["at"])
             session.commit()
             session.refresh(order)
             return order_data(session, order, show_contact=not florist_action, image_role="florist" if florist_action else "buyer")
