@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import base64
+import json
 from datetime import datetime, timezone
 from io import BytesIO
 import os
@@ -265,7 +266,9 @@ class SubmissionAndLimits(unittest.TestCase):
         with self.real_mode(AI_DAILY_IMAGES="1"), patch("app.ai.httpx.post", side_effect=self.image_provider) as provider:
             for prompt, code in (("Нарисуй автомобиль вместо цветов", "image_wish_scope"),
                                  ("Добавь десять цветов, которых нет в корзине", "image_wish_composition"),
-                                 ("Расположи пионы в центре", "image_wish_composition")):
+                                 ("Расположи пионы в центре", "image_wish_composition"),
+                                 ("Сделай розы белыми и букет округлым", "image_wish_composition"),
+                                 ("Сделай букет плотным и поставь рядом кролика", "image_wish_scope")):
                 result = self.draft_image(wishes=prompt)
                 self.assertEqual(result.status_code, 422, result.text)
                 self.assertEqual(result.json()["code"], code)
@@ -276,6 +279,81 @@ class SubmissionAndLimits(unittest.TestCase):
             prompt = provider.call_args.kwargs["json"]["input"]["prompt"]
             self.assertIn("flowering meadow", prompt)
             self.assertNotIn("Поменяй фон", prompt)
+
+    def test_image_wish_hybrid_path(self):
+        flowers = [{"id": name, "quantity": 1} for name in ("lily-white", "rose-pink", "tulip-pink")]
+        scenarios = (
+            ("", None, ("standard studio composition",)),
+            ("Расположи лилии в центре", None, ("lily stems in the center",)),
+            ("Расположи лилии в центре розы слева и тюльпаны справа", None, ("lily stems in the center", "rose stems on the left", "tulip stems on the right")),
+            ("Сделай букет очень плотным", None, ("very dense",)),
+            ("Сделай букет максимально пышным", None, ("maximum visual fullness",)),
+            ("Сделай букет плотным и округлым", None, ("dense", "rounded")),
+            ("Сделай букет очень плотным, округлым и асимметричным", None,
+             ("very dense", "rounded", "natural asymmetry")),
+            ("лилии в центре розы вокруг них",
+             {"placements": [{"group": {"kind": "lily"}, "position": "center"},
+                             {"group": {"kind": "rose"}, "position": "edges"}]},
+             ("lily stems in the center", "rose stems around the edges")),
+            ("Поменяй композицию так, чтобы розы обрамляли лилии",
+             {"placements": [{"group": {"kind": "rose"}, "position": "edges"}]}, ("rose stems around the edges",)),
+            ("Добавь больше объёма розам",
+             {"fullness": "lush"}, ("fuller silhouette",)),
+            ("Пусть розы будут немного выше тюльпанов",
+             {"heights": [{"group": {"kind": "rose"}, "relative_to": {"kind": "tulip"}, "position": "higher"}]}, ("rose stems slightly higher than the existing tulip stems",)),
+            ("Белые цветы в центре, розовые по краям",
+             {"placements": [{"group": {"shade": "white"}, "position": "center"}, {"group": {"shade": "pink"}, "position": "edges"}]}, ("white flower stems in the center", "pink flower stems around the edges")),
+            ("Сделай композицию похожей на цветочное облако",
+             {"arrangement": "cloud", "fullness": "lush"}, ("cloud-like", "fuller")),
+            ("Сделай букет асимметричным на фоне цветущего сада", None, ("natural asymmetry", "garden")),
+            ("Добавь рядом морскую свинку", None, ("one small guinea pig",)),
+        )
+        with self.real_mode(AI_DAILY_IMAGES="50", AI_DAILY_IMAGES_GUEST="20", AI_DAILY_TEXT_GUEST="20"):
+            for wishes, parsed, fragments in scenarios:
+                with self.subTest(wishes=wishes):
+                    def provider(url, **settings):
+                        if url.endswith("/chat/completions"):
+                            self.assertIsNotNone(parsed)
+                            result = {"allowed": True, "wish": parsed}
+                            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]}, request=httpx.Request("POST", url))
+                        return self.image_provider(url, **settings)
+
+                    with patch("app.ai.httpx.post", side_effect=provider) as mocked:
+                        result = self.draft_image(wishes=wishes, bouquet={"items": flowers}, draft_id=str(uuid4()))
+                    self.assertEqual(result.status_code, 201, result.text)
+                    self.assertEqual([call.args[0].rsplit("/v1", 1)[1] for call in mocked.call_args_list],
+                                     (["/chat/completions"] if parsed is not None else []) + ["/media"])
+                    prompt = mocked.call_args.kwargs["json"]["input"]["prompt"]
+                    for fragment in fragments:
+                        self.assertIn(fragment, prompt)
+                    if wishes:
+                        self.assertNotIn(wishes, prompt)
+
+    def test_invalid_fallback_never_calls_image_model(self):
+        cases = (
+            {"allowed": True, "wish": {"background": "burning city"}},
+            {"allowed": True, "wish": {"placements": [{"group": {"kind": "peony"}, "position": "center"}]}},
+            {"allowed": True, "wish": {"placements": [{"group": {"kind": "rose", "shade": "white"}, "position": "center"}]}},
+            {"allowed": True, "wish": {"heights": [{"group": {"kind": "rose"}, "relative_to": {"shade": "pink"}, "position": "higher"}]}},
+            {"allowed": True, "wish": {"prop": "guinea_pig"}},
+            {"allowed": True, "wish": {}},
+            {"allowed": False, "wish": {"background": "garden"}},
+        )
+        with self.real_mode(AI_DAILY_IMAGES="1", AI_DAILY_TEXT_GUEST="10"):
+            for data in cases:
+                with self.subTest(data=data):
+                    url = "https://provider.example.test/v1/chat/completions"
+                    response = httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]}, request=httpx.Request("POST", url))
+                    with patch("app.ai.httpx.post", return_value=response) as mocked:
+                        result = self.draft_image(wishes="Хочу, чтобы букет напоминал цветочное облако")
+                    self.assertEqual(result.status_code, 422, result.text)
+                    mocked.assert_called_once()
+                    self.assertEqual(mocked.call_args.args[0], url)
+            with patch("app.ai.httpx.post", side_effect=self.image_provider) as mocked:
+                result = self.draft_image(wishes="")
+                self.assertEqual(result.status_code, 201, result.text)
+                self.assertEqual(result.json()["image_attempts"], 1)
+                mocked.assert_called_once()
 
     def test_provider_rejection_does_not_spend_image_or_text_allowance(self):
         def rejections(url, **request):

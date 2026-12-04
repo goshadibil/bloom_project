@@ -25,7 +25,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as Database
 
 from . import ai, gallery
-from .ai_scope import ImageWishError, image_description, image_wish, postcard_topic, scoped_advice
+from .ai_scope import (
+    ImageWishError, UnparsedImageWish, image_description, image_wish, postcard_topic, scoped_advice, verify_image_wish,
+)
 from .catalog import Bouquet, CATALOG, Input, StockConflict, quote, snapshot_composition
 from .db import IMAGE_QUOTA_TIMEZONE, Base, CatalogEntry, DailyQuota, DraftSubmission, FlowerStock, GalleryVerifiedGeneration, Generation, ImageUsage, Order, Session, User
 
@@ -457,10 +459,40 @@ def create_app(database_url=None):
         response.delete_cookie("bloom_session", secure=secure, samesite="strict")
         return {"ok": True}
 
+    def image_target(session, payload, request, owner, *, save_draft=False):
+        """Определяет доступный клиенту состав, при необходимости закрепляет черновик."""
+        user = authenticate(session, request)
+        role = user.role if user else "buyer"
+        order = get_order(session, payload.order_key, user) if payload.order_key else None
+        if order:
+            allowed = {"review", "changes", "proposed"} if role == "florist" else {"changes"}
+            if order.status not in allowed:
+                raise HTTPException(409, "На этом этапе нельзя изменить визуализацию.")
+            snapshot = order.snapshot
+            bouquet = order_bouquet(session, order.key)
+        elif payload.bouquet:
+            draft_id = str(payload.draft_id) if payload.draft_id else None
+            draft = None
+            if draft_id:
+                draft = own_draft(session, draft_id, owner) if save_draft else session.get(DraftSubmission, draft_id)
+                if draft and draft.owner != owner:
+                    raise APIError(404, "draft_not_found", "Черновик не найден.")
+            if draft and draft.order_key:
+                raise APIError(409, "draft_submitted", "Букет уже отправлен флористу. Откройте заявку.")
+            snapshot = quote_current(session, payload.bouquet, required=True)
+            bouquet = f"draft:{draft_id}" if draft_id else f"visitor:{token_hash(owner + repr(snapshot_composition(snapshot)))}"
+        else:
+            raise HTTPException(422, "Добавьте цветы перед генерацией.")
+        return user, role, order, snapshot, bouquet
+
     @app.post("/api/generate", status_code=201)
     def generate(payload: GenerationInput, request: Request, response: Response):
         try:
             wish = image_wish(payload.wishes)
+        except UnparsedImageWish as err:
+            if ai.mode() != "real":
+                raise APIError(422, err.code, str(err)) from None
+            wish = None
         except ImageWishError as err:
             raise APIError(422, err.code, str(err)) from None
         owner = visitor(request, response)
@@ -472,30 +504,23 @@ def create_app(database_url=None):
                 raise HTTPException(422, "Добавьте предпросмотр в формате PNG.") from None
             if not reference.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
                 raise HTTPException(422, "Добавьте предпросмотр в формате PNG.")
-        with db() as session:
-            user = authenticate(session, request)
-            role = user.role if user else "buyer"
-            order = get_order(session, payload.order_key, user) if payload.order_key else None
-            if order:
-                allowed = {"review", "changes", "proposed"} if role == "florist" else {"changes"}
-                if order.status not in allowed:
-                    raise HTTPException(409, "На этом этапе нельзя изменить визуализацию.")
-                snapshot = order.snapshot
-                bouquet = order_bouquet(session, order.key)
-            elif payload.bouquet:
-                draft = own_draft(session, payload.draft_id, owner) if payload.draft_id else None
-                if draft and draft.order_key:
-                    raise APIError(409, "draft_submitted", "Букет уже отправлен флористу. Откройте заявку.")
-                snapshot = quote_current(session, payload.bouquet, required=True)
-                bouquet = f"draft:{draft.id}" if draft else f"visitor:{token_hash(owner + repr(snapshot_composition(snapshot)))}"
-            else:
-                raise HTTPException(422, "Добавьте цветы перед генерацией.")
+        if wish is None:
+            with db() as session:
+                _, _, _, checked_snapshot, _ = image_target(session, payload, request, owner)
+            ai.validate_provider("image")
+            try:
+                # Интерпретация учитывается в текстовой квоте. SQLite открыт только для коротких операций.
+                with text_request(request) as reserve:
+                    wish = ai.interpret_image_wish(checked_snapshot, payload.wishes, before_request=reserve)
+            except ImageWishError as err:
+                raise APIError(422, err.code, str(err)) from None
 
-            if (wish.focus and all(row["kind"] != wish.focus for row in snapshot["items"]) or
-                    wish.decoration == "wrap" and not snapshot["packaging"] or
-                    wish.decoration == "ribbon" and not snapshot["ribbon"]):
-                err = ImageWishError(composition=True)
-                raise APIError(422, err.code, str(err))
+        with db() as session:
+            user, role, order, snapshot, bouquet = image_target(session, payload, request, owner, save_draft=True)
+            try:
+                verify_image_wish(wish, snapshot, payload.wishes)
+            except ImageWishError as err:
+                raise APIError(422, err.code, str(err)) from None
             if payload.previous_image_id:
                 previous = get_image(session, payload.previous_image_id, owner=owner, order=order, required=False)
                 if previous and (not order or previous.id in order.images or previous.owner == owner):

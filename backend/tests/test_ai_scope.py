@@ -7,13 +7,14 @@ class ScopeTests(unittest.TestCase):
     def test_allowed_image_edits(self):
         for prompt, expected in (
             ('Сделай букет более раскидистым', 'fan'),
-            ('Расположи розы в центре', 'rose'),
             ('Сделай композицию более симметричной', 'balanced'),
             ('Поменяй фон на цветущий луг', 'meadow'),
             ('Добавь рядом морскую свинку', 'guinea_pig'),
         ):
             with self.subTest(prompt=prompt):
                 self.assertIn(expected, vars(image_wish(prompt)).values())
+        placement, = image_wish('Расположи розы в центре').placements
+        self.assertEqual((placement.group.kind, placement.position), ('rose', 'center'))
 
     def test_off_topic_and_composition_changes(self):
         for prompt in ('Вместо букета нарисуй человека', 'Добавь портрет политика',
