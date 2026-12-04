@@ -18,7 +18,7 @@ class ImageWish:
     symmetry: str = ""
     background: str = ""
     lighting: str = ""
-    focus: str = ""
+    placements: tuple[tuple[str, str], ...] = ()
     decoration: str = ""
     prop: str = ""
 
@@ -39,10 +39,37 @@ FLOWERS = {
 }
 OPTIONS = {
     "arrangement": {
-        "fan": (r"раскидист\w*|свободн\w*|веер\w*|воздушн\w*|пышн\w*|шире", "a loose fan-shaped arrangement", "Более раскидистая композиция"),
-        "compact": (r"компакт\w*|плотн\w*|ближе друг к другу", "a compact arrangement", "Компактная композиция"),
-        "rounded": (r"округл\w*|кругл\w*|шарообразн\w*", "a rounded arrangement", "Округлая композиция"),
-        "elongated": (r"вытянут\w*|вертикальн\w*|выше", "an elongated arrangement", "Вытянутая композиция"),
+        "very_dense": (
+            r"(?:очень|максимально|сильно)\s+(?:плотн\w*|компакт\w*)",
+            "a very dense arrangement with minimal gaps between flowers",
+            "Очень плотная композиция",
+        ),
+        "very_loose": (
+            r"(?:очень|максимально)\s+(?:свободн\w*|воздушн\w*)",
+            "a very airy arrangement with generous spacing",
+            "Очень воздушная композиция",
+        ),
+        "compact": (
+            r"компакт\w*|плотн\w*|плотнее|ближе друг к другу",
+            "a compact dense arrangement",
+            "Плотная композиция",
+        ),
+        "fan": (
+            r"раскидист\w*|свободн\w*|веер\w*|воздушн\w*|"
+            r"пышн\w*|пышнее|шире|менее плотн\w*",
+            "a loose lush fan-shaped arrangement",
+            "Раскидистая композиция",
+        ),
+        "rounded": (
+            r"округл\w*|кругл\w*|шарообразн\w*",
+            "a rounded arrangement",
+            "Округлая композиция",
+        ),
+        "elongated": (
+            r"вытянут\w*|вертикальн\w*",
+            "an elongated arrangement",
+            "Вытянутая композиция",
+        ),
     },
     "symmetry": {
         "natural": (r"асимметр\w*|естественн\w*", "natural asymmetry", "Естественная композиция"),
@@ -71,6 +98,49 @@ OPTIONS = {
     },
 }
 
+POSITIONS = {
+    "center": (
+        r"в центр\w*|по центр\w*|посередине",
+        "in the center",
+        "в центре",
+    ),
+    "left": (
+        r"слева|налево|в левой части",
+        "on the left",
+        "слева",
+    ),
+    "right": (
+        r"справа|направо|в правой части",
+        "on the right",
+        "справа",
+    ),
+    "front": (
+        r"спереди|на переднем плане",
+        "in the front",
+        "спереди",
+    ),
+    "back": (
+        r"сзади|на заднем плане",
+        "in the back",
+        "сзади",
+    ),
+    "top": (
+        r"сверху|выше|в верхней части",
+        "higher in the bouquet",
+        "выше",
+    ),
+    "bottom": (
+        r"снизу|ниже|в нижней части",
+        "lower in the bouquet",
+        "ниже",
+    ),
+    "edges": (
+        r"по краям|по бокам",
+        "around the edges",
+        "по краям",
+    ),
+}
+
 CONNECTORS = re.compile(
     r"(?:(?:пожалуйста|чуть|немного|более|слегка|очень|можно|чтобы|на|по|в|с|и|а|к|у|для|рядом|был|была|"
     r"сдела\w*|поменя\w*|измен\w*|располож\w*|собра\w*|размест\w*|"
@@ -96,43 +166,113 @@ ADVICE = re.compile(
 
 
 def image_wish(text):
-    """Преобразует пожелание в закрытый набор значений или отклоняет весь запрос."""
-    remaining = normalize("NFKC", text).casefold().replace("ё", "е").strip()
+    """Проверяет пожелания и извлекает разрешённые параметры."""
+
+    remaining = normalize("NFKC", text)
+    remaining = remaining.casefold().replace("ё", "е").strip()
+
     if not remaining:
         return ImageWish()
+
     selected = {}
-    for field in ("prop", "decoration", "background", "arrangement", "symmetry", "lighting"):
+    placements = []
+
+    # Сначала извлекаем расположение отдельных видов цветов.
+    for kind, (flower_pattern, _) in FLOWERS.items():
+        for position, (position_pattern, _, _) in POSITIONS.items():
+
+            pattern = (
+                rf"\b(?:{flower_pattern})"
+                rf"\s+(?:{position_pattern})\b"
+            )
+
+            remaining, count = re.subn(
+                pattern, " ", remaining
+            )
+
+            if count:
+                placements.append((kind, position))
+
+    # Проверяем противоречивое расположение одного вида цветов.
+    flower_positions = {}
+
+    for kind, position in placements:
+        previous = flower_positions.get(kind)
+
+        if previous is not None and previous != position:
+            raise ImageWishError()
+
+        flower_positions[kind] = position
+
+    # Извлекаем остальные разрешённые пожелания.
+    fields = (
+        "prop",
+        "decoration",
+        "background",
+        "arrangement",
+        "symmetry",
+        "lighting",
+    )
+
+    for field in fields:
         for key, (pattern, _, _) in OPTIONS[field].items():
-            remaining, count = re.subn(r"\b(?:" + pattern + r")\b", " ", remaining)
+
+            remaining, count = re.subn(
+                rf"\b(?:{pattern})\b",
+                " ",
+                remaining,
+            )
+
             if count:
                 if field in selected:
                     raise ImageWishError()
+
                 selected[field] = key
+
+    # Запрещаем изменение фактического состава заказа.
     if COMPOSITION.search(remaining):
         raise ImageWishError(composition=True)
-    for kind, (pattern, _) in FLOWERS.items():
-        remaining, count = re.subn(r"\b(?:" + pattern + r")\s+(?:в центр\w*|по центр\w*)\b", " ", remaining)
-        if count:
-            if "focus" in selected:
-                raise ImageWishError()
-            selected["focus"] = kind
+
+    # Проверяем, что не осталось неизвестных инструкций.
     leftovers = remaining.strip(" ,.?!-")
-    if not selected or (leftovers and not CONNECTORS.fullmatch(leftovers)):
+
+    if leftovers and not CONNECTORS.fullmatch(leftovers):
         raise ImageWishError()
-    return ImageWish(**selected)
+
+    if not selected and not placements:
+        raise ImageWishError()
+
+    return ImageWish(
+        placements=tuple(dict.fromkeys(placements)),
+        **selected,
+    )
 
 
 def image_description(wish):
-    description, caption = [], []
+    description = []
+    caption = []
+
     for field in OPTIONS:
         key = getattr(wish, field)
+
         if key:
             _, instruction, label = OPTIONS[field][key]
+
             description.append(instruction)
             caption.append(label)
-    if wish.focus:
-        description.append(f"place the existing {wish.focus} stems near the center")
-        caption.append(f"Расположить {FLOWERS[wish.focus][1]} в центре")
+
+    for flower, position in wish.placements:
+        _, position_en, position_ru = POSITIONS[position]
+        flower_ru = FLOWERS[flower][1]
+
+        description.append(
+            f"place the existing {flower} stems {position_en}"
+        )
+
+        caption.append(
+            f"Расположить {flower_ru} {position_ru}"
+        )
+
     return "; ".join(description), "; ".join(caption)
 
 
