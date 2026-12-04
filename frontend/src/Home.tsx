@@ -118,7 +118,7 @@ function BouquetDemonstration({ catalog }: { catalog: Catalog }) {
       <article className="demonstration-card">
         <h3>ИИ визуализирует</h3>
         <div className="demonstration-media result">
-          <img src="/media/bloom-demo-bouquet.webp" width="780" height="1040" alt="Розовые розы, белые пионы и эвкалипт в кремовой упаковке с белой лентой" loading="lazy" decoding="async" />
+          <img src="/media/bloom-demo-bouquet.webp" width="768" height="1024" alt="Пять розовых роз, четыре белых пиона и ветка эвкалипта в кремовой упаковке с белой лентой" loading="lazy" decoding="async" />
         </div>
         <p className="demonstration-caption">Демонстрационная визуализация</p>
       </article>

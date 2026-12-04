@@ -15,7 +15,7 @@ from .studio import image_data
 
 
 BOUQUET = {
-    "items": [{"id": "rose-pink", "quantity": 5}, {"id": "peony-white", "quantity": 3},
+    "items": [{"id": "rose-pink", "quantity": 5}, {"id": "peony-white", "quantity": 4},
               {"id": "eucalyptus-green", "quantity": 1}],
     "packaging": "matte-cream", "ribbon": "satin-white",
     "postcard": {"color": "cream", "design": "floral", "text": "Желаю радости и вдохновения!"},
